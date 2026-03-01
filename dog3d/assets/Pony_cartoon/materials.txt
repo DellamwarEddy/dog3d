@@ -1,0 +1,44 @@
+# Asset Information
+Name: Pony_cartoon
+Meshes: 4
+
+Mesh 0:
+  Indices: 6
+  Albedo: 0 0 0
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 1:
+  Indices: 450
+  Albedo: 0 0 0
+  Metallic: 0
+  Roughness: 0.05
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 0.15
+  IsGlass: true
+
+Mesh 2:
+  Indices: 17814
+  Albedo: 0 0 0
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 3:
+  Indices: 6744
+  Albedo: 0 0 0
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+

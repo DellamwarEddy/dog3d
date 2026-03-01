@@ -1,0 +1,4451 @@
+/*
+================================================================================
+  DEFERRED RENDERER WITH VCT GI
+  - Deferred shading pipeline (G-Buffer: albedo, normal, material, depth)
+  - Voxel Cone Tracing (VCT) Global Illumination
+  - Cascaded Shadow Maps (CSM) for directional light
+  - Order-independent transparency (OIT) via weighted blended
+  - PBR materials (metallic/roughness) + glass/transparent support
+  - ImGui UI for scene management, material editing, asset loading
+  - EnTT ECS for scene entities
+  - spdlog logging
+
+  LOADER SPLIT (each format uses the best native library):
+    .obj              -> tinyobjloader  (resolves MTL textures correctly)
+    .gltf / .glb      -> tinygltf       (reads embedded/external textures per spec)
+    (Assimp removed — no conflicts, no APIENTRY/stb redefinition issues)
+
+================================================================================
+  DEPENDENCIES (vcpkg x64-windows or manual):
+    glad, glfw3, glm
+    tinygltf          (header-only, single .h)
+    tinyobjloader:x64-windows
+    stb               (stb_image.h, stb_image_write.h)
+    nfd
+    spdlog
+    entt
+    imgui (+ imgui_impl_glfw + imgui_impl_opengl3)
+
+  COMPILE (MSVC example via vcpkg toolchain):
+    cmake -B build -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake
+    cmake --build build --config Release
+
+  COMPILE (GCC/Clang example):
+    g++ DeferredRenderer.cpp -o renderer \
+      -lglad -lglfw -lnfd -lspdlog \
+      `pkg-config --libs gl` \
+      -std=c++17 -O2
+
+  NOTE: ImGui source files (imgui.cpp, imgui_draw.cpp, imgui_tables.cpp,
+        imgui_widgets.cpp, imgui_impl_glfw.cpp, imgui_impl_opengl3.cpp)
+        must be compiled alongside this file in your build system.
+================================================================================
+*/
+
+// ---- Core ----
+// Suppress MSVC CRT deprecation warnings (sprintf, fopen etc. used by third-party headers)
+#ifdef _MSC_VER
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+#pragma warning(disable: 4996)  // 'function': was declared deprecated
+#endif
+
+#include <iostream>
+#include <fstream>
+#include <sstream>
+#include <vector>
+#include <string>
+#include <unordered_map>
+#include <memory>
+#include <functional>
+#include <optional>
+#include <filesystem>
+#include <algorithm>
+#include <cstring>
+#include <cmath>
+#include <numeric>
+
+// ---- OpenGL stack ----
+// On Windows, windows.h may already define APIENTRY; undefine before glad to avoid redefinition.
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#ifdef APIENTRY
+#undef APIENTRY
+#endif
+#endif
+#include <glad/glad.h>
+#include <GLFW/glfw3.h>
+
+// ---- Math ----
+// Must be defined before any glm/gtx/ experimental header
+#define GLM_ENABLE_EXPERIMENTAL
+#include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/type_ptr.hpp>
+#include <glm/gtx/quaternion.hpp>
+#include <glm/gtx/norm.hpp>
+
+// ---- STB Image — compiled ONCE, here, before anything else touches it ----
+//
+// tinygltf by default will:
+//   (a) #include "stb_image.h"           <- stopped by TINYGLTF_NO_INCLUDE_STB_IMAGE
+//   (b) #define STB_IMAGE_IMPLEMENTATION <- stopped by TINYGLTF_NO_STB_IMAGE_IMPLEMENTATION
+// We need ALL FOUR defines below so tinygltf never touches stb at all.
+// We own the stb compilation entirely via the two #defines + includes here.
+#define STB_IMAGE_IMPLEMENTATION
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include <stb_image.h>
+#include <stb_image_write.h>
+
+// ---- Assets: tinyobjloader (OBJ/MTL) ----
+#define TINYOBJLOADER_IMPLEMENTATION
+#include <tiny_obj_loader.h>
+
+// ---- Assets: tinygltf (glTF 2.0 / GLB) ----
+// All four guards must be defined BEFORE including tiny_gltf.h.
+// NO_INCLUDE_*        = do not #include stb_image.h / stb_image_write.h inside tinygltf
+// NO_*_IMPLEMENTATION = do not define STB_IMAGE_IMPLEMENTATION inside tinygltf
+#define TINYGLTF_IMPLEMENTATION
+#define TINYGLTF_NO_INCLUDE_STB_IMAGE
+#define TINYGLTF_NO_INCLUDE_STB_IMAGE_WRITE
+#define TINYGLTF_NO_STB_IMAGE_IMPLEMENTATION
+#define TINYGLTF_NO_STB_IMAGE_WRITE_IMPLEMENTATION
+#include <tiny_gltf.h>
+
+// ---- File Dialog ----
+#include <nfd.h>
+
+// ---- Utils ----
+#include <spdlog/spdlog.h>
+#include <spdlog/sinks/stdout_color_sinks.h>
+
+// ---- ECS ----
+#include <entt/entt.hpp>
+
+// ---- ImGui ----
+#include <imgui.h>
+#include <imgui_impl_glfw.h>
+#include <imgui_impl_opengl3.h>
+
+// ============================================================
+//  CONSTANTS & GLOBALS
+// ============================================================
+static const int   SCREEN_W = 1600;
+static const int   SCREEN_H = 900;
+static const int   SHADOW_W = 2048;
+static const int   SHADOW_H = 2048;
+static const int   CSM_CASCADES = 4;
+static const int   VOXEL_DIM = 128;   // VCT voxel grid resolution
+static const float VOXEL_WORLD_SZ = 30.0f; // world units covered by voxel grid
+
+static GLFWwindow* g_Window = nullptr;
+
+// ============================================================
+//  SHADER SOURCE STRINGS
+// ============================================================
+
+// ---------- Geometry Pass ----------
+static const char* SRC_GBUF_VERT = R"GLSL(
+#version 460 core
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNormal;
+layout(location=2) in vec2 aUV;
+layout(location=3) in vec3 aTangent;
+
+out vec3 vWorldPos;
+out vec3 vNormal;
+out vec2 vUV;
+out mat3 vTBN;
+
+uniform mat4 uModel;
+uniform mat4 uView;
+uniform mat4 uProj;
+uniform mat3 uNormalMat;
+
+void main(){
+    vec4 worldPos = uModel * vec4(aPos, 1.0);
+    vWorldPos = worldPos.xyz;
+
+    vec3 T = normalize(uNormalMat * aTangent);
+    vec3 N = normalize(uNormalMat * aNormal);
+    T = normalize(T - dot(T,N)*N);
+    vec3 B = cross(N,T);
+    vTBN = mat3(T,B,N);
+
+    vNormal = N;
+    vUV = aUV;
+    gl_Position = uProj * uView * worldPos;
+}
+)GLSL";
+
+static const char* SRC_GBUF_FRAG = R"GLSL(
+#version 460 core
+in vec3 vWorldPos;
+in vec3 vNormal;
+in vec2 vUV;
+in mat3 vTBN;
+
+layout(location=0) out vec3  gAlbedo;
+layout(location=1) out vec4  gNormalMetal;  // xyz=normal, w=metallic
+layout(location=2) out vec2  gRoughAO;      // x=rough, y=ao
+layout(location=3) out float gDepth;
+
+uniform sampler2D uAlbedoMap;
+uniform sampler2D uNormalMap;
+uniform sampler2D uMetalRoughMap;
+uniform sampler2D uAOMap;
+uniform sampler2D uEmissiveMap;
+
+uniform vec4  uBaseColor;
+uniform float uMetallic;
+uniform float uRoughness;
+uniform float uAO;
+uniform bool  uHasNormalMap;
+uniform bool  uHasMetalRoughMap;
+uniform bool  uHasAOMap;
+uniform bool  uIsTransparent;
+uniform float uAlpha;
+
+void main(){
+    vec4 albedoSample = texture(uAlbedoMap, vUV);
+    vec3 albedo = albedoSample.rgb * uBaseColor.rgb;
+    float alpha  = albedoSample.a  * uBaseColor.a * uAlpha;
+
+    if(uIsTransparent && alpha < 0.01) discard;
+    if(!uIsTransparent && alpha < 0.5) discard;
+
+    vec3 N = normalize(vNormal);
+    if(uHasNormalMap){
+        vec3 tn = texture(uNormalMap, vUV).rgb * 2.0 - 1.0;
+        N = normalize(vTBN * tn);
+    }
+
+    float metallic  = uMetallic;
+    float roughness = uRoughness;
+    if(uHasMetalRoughMap){
+        vec4 mr = texture(uMetalRoughMap, vUV);
+        metallic  = mr.b;
+        roughness = mr.g;
+    }
+
+    float ao = uAO;
+    if(uHasAOMap) ao = texture(uAOMap, vUV).r;
+
+    gAlbedo       = albedo;
+    gNormalMetal  = vec4(N * 0.5 + 0.5, metallic);
+    gRoughAO      = vec2(roughness, ao);
+    gDepth        = gl_FragCoord.z;
+}
+)GLSL";
+
+// ---------- Voxelization ----------
+static const char* SRC_VOXEL_VERT = R"GLSL(
+#version 460 core
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNormal;
+layout(location=2) in vec2 aUV;
+
+out vec3 vWorldPos;
+out vec3 vNormal;
+out vec2 vUV;
+
+uniform mat4 uModel;
+
+void main(){
+    vWorldPos = (uModel * vec4(aPos,1.0)).xyz;
+    vNormal   = normalize(mat3(transpose(inverse(uModel))) * aNormal);
+    vUV       = aUV;
+    gl_Position = vec4(vWorldPos, 1.0);
+}
+)GLSL";
+
+static const char* SRC_VOXEL_GEOM = R"GLSL(
+#version 460 core
+layout(triangles) in;
+layout(triangle_strip, max_vertices=3) out;
+
+in vec3 vWorldPos[];
+in vec3 vNormal[];
+in vec2 vUV[];
+
+out vec3 gWorldPos;
+out vec3 gNormal;
+out vec2 gUV;
+flat out int gAxis;
+
+void main(){
+    vec3 faceN = abs(cross(vWorldPos[1]-vWorldPos[0], vWorldPos[2]-vWorldPos[0]));
+    gAxis = faceN.x > faceN.y && faceN.x > faceN.z ? 0 :
+            faceN.y > faceN.z ? 1 : 2;
+
+    for(int i=0;i<3;i++){
+        gWorldPos = vWorldPos[i];
+        gNormal   = vNormal[i];
+        gUV       = vUV[i];
+        vec3 p    = vWorldPos[i];
+        if(gAxis==0)      gl_Position = vec4(p.y, p.z, 0.0, 1.0);
+        else if(gAxis==1) gl_Position = vec4(p.x, p.z, 0.0, 1.0);
+        else              gl_Position = vec4(p.x, p.y, 0.0, 1.0);
+        EmitVertex();
+    }
+    EndPrimitive();
+}
+)GLSL";
+
+static const char* SRC_VOXEL_FRAG = R"GLSL(
+#version 460 core
+in vec3 gWorldPos;
+in vec3 gNormal;
+in vec2 gUV;
+flat in int gAxis;
+
+layout(rgba8, binding=0) uniform image3D uVoxelAlbedo;
+layout(rgba8, binding=1) uniform image3D uVoxelNormal;
+
+uniform sampler2D uAlbedoMap;
+uniform vec4  uBaseColor;
+uniform float uVoxelHalfSize;  // half extent of voxel world
+uniform int   uVoxelDim;
+uniform vec3  uSunDir;
+uniform vec3  uSunColor;
+
+vec3 worldToVoxel(vec3 wpos){
+    return (wpos / uVoxelHalfSize) * 0.5 + 0.5;
+}
+
+void main(){
+    vec3 albedo = texture(uAlbedoMap, gUV).rgb * uBaseColor.rgb;
+    float ndotl = max(dot(normalize(gNormal), -uSunDir), 0.1);
+    vec3 radiance = albedo * uSunColor * ndotl;
+
+    vec3 uv = worldToVoxel(gWorldPos);
+    if(any(lessThan(uv, vec3(0.0))) || any(greaterThan(uv, vec3(1.0)))) return;
+
+    ivec3 voxelCoord = ivec3(uv * float(uVoxelDim));
+    imageStore(uVoxelAlbedo, voxelCoord, vec4(radiance, 1.0));
+    imageStore(uVoxelNormal, voxelCoord, vec4(normalize(gNormal)*0.5+0.5, 1.0));
+}
+)GLSL";
+
+// ---------- VCT Mip Generation (compute) ----------
+static const char* SRC_VOXEL_MIP = R"GLSL(
+#version 460 core
+layout(local_size_x=4, local_size_y=4, local_size_z=4) in;
+
+layout(rgba8, binding=0) uniform readonly  image3D uSrc;
+layout(rgba8, binding=1) uniform writeonly image3D uDst;
+
+void main(){
+    ivec3 dst = ivec3(gl_GlobalInvocationID.xyz);
+    ivec3 src = dst * 2;
+    vec4 acc = vec4(0.0);
+    float w = 0.0;
+    for(int z=0;z<2;z++) for(int y=0;y<2;y++) for(int x=0;x<2;x++){
+        vec4 s = imageLoad(uSrc, src + ivec3(x,y,z));
+        if(s.a > 0.0){ acc += s; w += 1.0; }
+    }
+    imageStore(uDst, dst, w > 0.0 ? acc/w : vec4(0.0));
+}
+)GLSL";
+
+// ---------- Lighting (deferred) with VCT ----------
+static const char* SRC_LIGHT_VERT = R"GLSL(
+#version 460 core
+out vec2 vUV;
+void main(){
+    const vec2 pos[3] = vec2[](vec2(-1,-1),vec2(3,-1),vec2(-1,3));
+    gl_Position = vec4(pos[gl_VertexID], 0.0, 1.0);
+    vUV = pos[gl_VertexID]*0.5+0.5;
+}
+)GLSL";
+
+static const char* SRC_LIGHT_FRAG = R"GLSL(
+#version 460 core
+in vec2 vUV;
+out vec4 FragColor;
+
+// G-Buffer
+uniform sampler2D gAlbedo;
+uniform sampler2D gNormalMetal;
+uniform sampler2D gRoughAO;
+uniform sampler2D gDepth;
+
+// VCT
+uniform sampler3D uVoxelAlbedo;
+uniform sampler3D uVoxelNormal;
+uniform float uVoxelHalfSize;
+uniform int   uVoxelDim;
+
+// Camera
+uniform mat4 uInvProj;
+uniform mat4 uInvView;
+uniform vec3 uCamPos;
+
+// Directional light (sun)
+uniform vec3  uSunDir;
+uniform vec3  uSunColor;
+uniform float uSunIntensity;
+uniform mat4  uLightSpaceMatrix[4];
+uniform sampler2DArray uShadowMap;
+uniform float uCascadeSplits[4];
+
+// Point lights
+#define MAX_POINT_LIGHTS 16
+uniform int   uNumPointLights;
+uniform vec3  uPointLightPos[MAX_POINT_LIGHTS];
+uniform vec3  uPointLightColor[MAX_POINT_LIGHTS];
+uniform float uPointLightRadius[MAX_POINT_LIGHTS];
+uniform samplerCubeShadow uPointShadow[MAX_POINT_LIGHTS];
+
+// IBL / sky
+uniform samplerCube uEnvMap;
+uniform samplerCube uIrradianceMap;
+uniform sampler2D   uBRDFLUT;
+
+const float PI = 3.14159265;
+
+// ---- PBR helpers ----
+float DistGGX(vec3 N, vec3 H, float r){
+    float a=r*r, a2=a*a, d=max(dot(N,H),0.0);
+    float d2=d*d*(a2-1.0)+1.0;
+    return a2/(PI*d2*d2);
+}
+float GeomSchlick(float d, float r){
+    float k=(r+1.0)*(r+1.0)/8.0;
+    return d/(d*(1.0-k)+k);
+}
+float GeomSmith(vec3 N,vec3 V,vec3 L,float r){
+    return GeomSchlick(max(dot(N,V),0.0),r)*GeomSchlick(max(dot(N,L),0.0),r);
+}
+vec3 FresnelSchlick(float cosT, vec3 F0){
+    return F0+(1.0-F0)*pow(clamp(1.0-cosT,0.0,1.0),5.0);
+}
+vec3 FresnelSchlickRoughness(float cosT, vec3 F0, float r){
+    return F0+(max(vec3(1.0-r),F0)-F0)*pow(clamp(1.0-cosT,0.0,1.0),5.0);
+}
+
+// ---- CSM Shadow ----
+float shadowCSM(vec3 worldPos, vec3 N, float viewDepth){
+    int layer = 3;
+    for(int i=0;i<4;i++) if(viewDepth < uCascadeSplits[i]){ layer=i; break; }
+    vec4 lsPos = uLightSpaceMatrix[layer] * vec4(worldPos,1.0);
+    vec3 proj   = lsPos.xyz / lsPos.w * 0.5 + 0.5;
+    if(proj.z > 1.0) return 0.0;
+    float bias  = max(0.005*(1.0-dot(N,-uSunDir)), 0.001);
+    float shadow = 0.0;
+    vec2 texelSize = 1.0/vec2(2048.0);
+    for(int x=-2;x<=2;x++) for(int y=-2;y<=2;y++){
+        float depth = texture(uShadowMap, vec3(proj.xy+vec2(x,y)*texelSize, float(layer))).r;
+        shadow += proj.z - bias > depth ? 1.0 : 0.0;
+    }
+    return shadow / 25.0;
+}
+
+// ---- World Pos Reconstruct ----
+vec3 worldPosFromDepth(float depth, vec2 uv){
+    vec4 ndcPos = vec4(uv*2.0-1.0, depth*2.0-1.0, 1.0);
+    vec4 viewPos = uInvProj * ndcPos;
+    viewPos /= viewPos.w;
+    return (uInvView * viewPos).xyz;
+}
+
+// ---- VCT Cone Trace ----
+vec3 worldToVoxelUV(vec3 wpos){
+    return (wpos / uVoxelHalfSize) * 0.5 + 0.5;
+}
+
+vec4 coneTrace(vec3 origin, vec3 dir, float aperture, float maxDist){
+    vec4 acc = vec4(0.0);
+    float dist = 0.05;
+    float voxelSize = (uVoxelHalfSize * 2.0) / float(uVoxelDim);
+    while(dist < maxDist && acc.a < 0.95){
+        float diam  = max(aperture * dist, voxelSize);
+        float lod   = log2(diam / voxelSize);
+        vec3  pos   = origin + dir * dist;
+        vec3  uv    = worldToVoxelUV(pos);
+        if(any(lessThan(uv,vec3(0.0)))||any(greaterThan(uv,vec3(1.0)))) break;
+        vec4  samp  = textureLod(uVoxelAlbedo, uv, lod);
+        acc += (1.0 - acc.a) * samp;
+        dist += diam;
+    }
+    return acc;
+}
+
+vec3 vctIndirectDiffuse(vec3 worldPos, vec3 N){
+    const float APERTURE = 0.57735; // ~60 deg half angle
+    const float MAX_DIST = uVoxelHalfSize;
+
+    // Build orthonormal basis around N
+    vec3 up    = abs(N.y) < 0.999 ? vec3(0,1,0) : vec3(1,0,0);
+    vec3 right = normalize(cross(up, N));
+    up         = cross(N, right);
+
+    vec4 gi = vec4(0.0);
+    // 6 cones (hemisphere + lateral)
+    const vec3 dirs[6] = vec3[](
+        vec3(0,1,0),
+        vec3(0,0.5,0.866025),
+        vec3(0.823639,0.5,0.267617),
+        vec3(0.509037,0.5,-0.700629),
+        vec3(-0.509037,0.5,-0.700629),
+        vec3(-0.823639,0.5,0.267617)
+    );
+    const float weights[6] = float[](0.25, 0.15, 0.15, 0.15, 0.15, 0.15);
+
+    for(int i=0;i<6;i++){
+        vec3 d = normalize(dirs[i].x*right + dirs[i].y*N + dirs[i].z*up);
+        gi += weights[i] * coneTrace(worldPos + N*0.1, d, APERTURE, MAX_DIST);
+    }
+    return gi.rgb;
+}
+
+vec3 vctIndirectSpecular(vec3 worldPos, vec3 N, vec3 V, float roughness){
+    vec3 R = reflect(-V, N);
+    float aperture = max(roughness * 0.5, 0.02);
+    vec4 gi = coneTrace(worldPos + N*0.1, R, aperture, uVoxelHalfSize);
+    return gi.rgb;
+}
+
+// ---- Main ----
+void main(){
+    float depth = texture(gDepth, vUV).r;
+    if(depth >= 1.0){ FragColor = vec4(0.1,0.12,0.15,1.0); return; }
+
+    vec3  albedo    = texture(gAlbedo,      vUV).rgb;
+    vec4  nm        = texture(gNormalMetal, vUV);
+    vec2  rAO       = texture(gRoughAO,     vUV).rg;
+
+    vec3  N         = normalize(nm.xyz * 2.0 - 1.0);
+    float metallic  = nm.w;
+    float roughness = rAO.x;
+    float ao        = rAO.y;
+
+    // View-space depth for CSM selection
+    float viewDepth = depth; // approximate; good enough for cascade selection
+
+    vec3  worldPos  = worldPosFromDepth(depth, vUV);
+    vec3  V         = normalize(uCamPos - worldPos);
+
+    vec3  F0 = mix(vec3(0.04), albedo, metallic);
+
+    // --- Directional light (PBR) ---
+    vec3 L = normalize(-uSunDir);
+    vec3 H = normalize(V + L);
+    float shadow = shadowCSM(worldPos, N, viewDepth);
+
+    float NdotL = max(dot(N,L), 0.0);
+    vec3  F     = FresnelSchlick(max(dot(H,V),0.0), F0);
+    float D     = DistGGX(N,H,roughness);
+    float G     = GeomSmith(N,V,L,roughness);
+    vec3 spec   = (D*G*F) / max(4.0*max(dot(N,V),0.0)*NdotL, 0.001);
+    vec3 kD     = (1.0-F)*(1.0-metallic);
+    vec3 direct = (kD * albedo / PI + spec) * uSunColor * uSunIntensity * NdotL * (1.0-shadow);
+
+    // --- Point lights ---
+    vec3 pointTotal = vec3(0.0);
+    for(int i=0;i<uNumPointLights;i++){
+        vec3  lDir  = uPointLightPos[i] - worldPos;
+        float dist  = length(lDir);
+        if(dist > uPointLightRadius[i]) continue;
+        vec3  lNorm = lDir / dist;
+        vec3  lH    = normalize(V + lNorm);
+        float att   = 1.0 / (dist*dist + 0.0001);
+        float ndl   = max(dot(N, lNorm), 0.0);
+        vec3  lF    = FresnelSchlick(max(dot(lH,V),0.0), F0);
+        float lD    = DistGGX(N,lH,roughness);
+        float lG    = GeomSmith(N,V,lNorm,roughness);
+        vec3  lSpec = (lD*lG*lF)/max(4.0*max(dot(N,V),0.0)*ndl,0.001);
+        vec3  lDiff = (1.0-lF)*(1.0-metallic)*albedo/PI;
+        pointTotal += (lDiff+lSpec)*uPointLightColor[i]*att*ndl*uPointLightRadius[i]*uPointLightRadius[i];
+    }
+
+    // --- VCT GI ---
+    vec3 giDiff = vctIndirectDiffuse(worldPos, N);
+    vec3 giSpec = vctIndirectSpecular(worldPos, N, V, roughness);
+    vec3 fresnelAmbient = FresnelSchlickRoughness(max(dot(N,V),0.0), F0, roughness);
+    vec3 ambient = ((1.0-fresnelAmbient)*(1.0-metallic)*albedo * giDiff + fresnelAmbient * giSpec) * ao;
+
+    // --- IBL fallback (if no voxels lit) ---
+    vec3 irradiance = texture(uIrradianceMap, N).rgb;
+    vec2 brdf       = texture(uBRDFLUT, vec2(max(dot(N,V),0.0), roughness)).rg;
+    vec3 envSpec    = textureLod(uEnvMap, reflect(-V,N), roughness*4.0).rgb * (fresnelAmbient*brdf.x+brdf.y);
+    vec3 iblAmbient = ((1.0-fresnelAmbient)*(1.0-metallic)*albedo*irradiance + envSpec)*ao;
+    ambient = mix(iblAmbient, ambient, clamp(length(giDiff)*3.0,0.0,1.0));
+
+    vec3 color = direct + pointTotal + ambient;
+
+    // Tone mapping (ACES approx) + gamma
+    color = color/(color+1.0);
+    color = pow(color, vec3(1.0/2.2));
+
+    FragColor = vec4(color, 1.0);
+}
+)GLSL";
+
+// ---------- Shadow Map ----------
+static const char* SRC_SHADOW_VERT = R"GLSL(
+#version 460 core
+layout(location=0) in vec3 aPos;
+uniform mat4 uLightSpace;
+uniform mat4 uModel;
+void main(){ gl_Position = uLightSpace * uModel * vec4(aPos,1.0); }
+)GLSL";
+static const char* SRC_SHADOW_FRAG = R"GLSL(
+#version 460 core
+void main(){}
+)GLSL";
+
+// ---------- OIT Accumulation ----------
+static const char* SRC_OIT_FRAG = R"GLSL(
+#version 460 core
+in vec2 vUV;
+out vec4 fragAccum;
+out float fragReveal;
+
+// same G-buffer reads + lighting inline (simplified for transparency)
+uniform sampler2D uAlbedoMap;
+uniform vec4  uBaseColor;
+uniform float uAlpha;
+uniform vec3  uSunDir;
+uniform vec3  uSunColor;
+// ... (use same lighting pass but accumulate OIT)
+
+void main(){
+    vec4 color = vec4(uBaseColor.rgb, uBaseColor.a * uAlpha);
+    float w = clamp(pow(min(1.0, color.a*10.0+0.01), 3.0)*1e8*
+              pow(1.0-gl_FragCoord.z*0.9,3.0), 1e-2, 3e3);
+    fragAccum  = vec4(color.rgb*color.a, color.a) * w;
+    fragReveal = color.a;
+}
+)GLSL";
+
+// ---------- OIT Composite ----------
+static const char* SRC_OIT_COMP_FRAG = R"GLSL(
+#version 460 core
+in vec2 vUV;
+out vec4 FragColor;
+uniform sampler2D uAccum;
+uniform sampler2D uReveal;
+void main(){
+    vec4  accum  = texture(uAccum, vUV);
+    float reveal = texture(uReveal, vUV).r;
+    if(accum.a < 0.0001){ discard; }
+    FragColor = vec4(accum.rgb / clamp(accum.a,0.001,5e4), 1.0-reveal);
+}
+)GLSL";
+
+// ============================================================
+//  SHADER UTILITIES
+// ============================================================
+struct Shader {
+    GLuint id = 0;
+
+    static GLuint compile(GLenum type, const char* src) {
+        GLuint s = glCreateShader(type);
+        glShaderSource(s, 1, &src, nullptr);
+        glCompileShader(s);
+        int ok; glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+        if (!ok) {
+            char log[2048]; glGetShaderInfoLog(s, 2048, nullptr, log);
+            spdlog::error("Shader compile error: {}", log);
+        }
+        return s;
+    }
+
+    void buildVF(const char* vert, const char* frag) {
+        GLuint v = compile(GL_VERTEX_SHADER, vert);
+        GLuint f = compile(GL_FRAGMENT_SHADER, frag);
+        id = glCreateProgram();
+        glAttachShader(id, v); glAttachShader(id, f);
+        glLinkProgram(id);
+        int ok; glGetProgramiv(id, GL_LINK_STATUS, &ok);
+        if (!ok) { char log[2048]; glGetProgramInfoLog(id, 2048, nullptr, log); spdlog::error("Link: {}", log); }
+        glDeleteShader(v); glDeleteShader(f);
+    }
+
+    void buildVGF(const char* vert, const char* geom, const char* frag) {
+        GLuint v = compile(GL_VERTEX_SHADER, vert);
+        GLuint g = compile(GL_GEOMETRY_SHADER, geom);
+        GLuint f = compile(GL_FRAGMENT_SHADER, frag);
+        id = glCreateProgram();
+        glAttachShader(id, v); glAttachShader(id, g); glAttachShader(id, f);
+        glLinkProgram(id);
+        int ok; glGetProgramiv(id, GL_LINK_STATUS, &ok);
+        if (!ok) { char log[2048]; glGetProgramInfoLog(id, 2048, nullptr, log); spdlog::error("Link: {}", log); }
+        glDeleteShader(v); glDeleteShader(g); glDeleteShader(f);
+    }
+
+    void buildCompute(const char* src) {
+        GLuint c = compile(GL_COMPUTE_SHADER, src);
+        id = glCreateProgram();
+        glAttachShader(id, c);
+        glLinkProgram(id);
+        glDeleteShader(c);
+    }
+
+    void use() const { glUseProgram(id); }
+    void setInt(const char* n, int v)              const { glUniform1i(glGetUniformLocation(id, n), v); }
+    void setFloat(const char* n, float v)            const { glUniform1f(glGetUniformLocation(id, n), v); }
+    void setBool(const char* n, bool v)             const { glUniform1i(glGetUniformLocation(id, n), (int)v); }
+    void setVec2(const char* n, glm::vec2 v)        const { glUniform2fv(glGetUniformLocation(id, n), 1, glm::value_ptr(v)); }
+    void setVec3(const char* n, glm::vec3 v)        const { glUniform3fv(glGetUniformLocation(id, n), 1, glm::value_ptr(v)); }
+    void setVec4(const char* n, glm::vec4 v)        const { glUniform4fv(glGetUniformLocation(id, n), 1, glm::value_ptr(v)); }
+    void setMat3(const char* n, glm::mat3 m)        const { glUniformMatrix3fv(glGetUniformLocation(id, n), 1, GL_FALSE, glm::value_ptr(m)); }
+    void setMat4(const char* n, glm::mat4 m)        const { glUniformMatrix4fv(glGetUniformLocation(id, n), 1, GL_FALSE, glm::value_ptr(m)); }
+    void setMat4v(const char* n, int cnt, const glm::mat4* m) const { glUniformMatrix4fv(glGetUniformLocation(id, n), cnt, GL_FALSE, glm::value_ptr(m[0])); }
+    void setFloatv(const char* n, int cnt, const float* v) const { glUniform1fv(glGetUniformLocation(id, n), cnt, v); }
+};
+
+// ============================================================
+//  TEXTURE LOADING
+// ============================================================
+static std::unordered_map<std::string, GLuint> g_TextureCache;
+
+GLuint loadTexture(const std::string& path, bool srgb = true) {
+    if (g_TextureCache.count(path)) return g_TextureCache[path];
+    stbi_set_flip_vertically_on_load(true);
+    int w, h, c;
+    unsigned char* data = stbi_load(path.c_str(), &w, &h, &c, 0);
+    if (!data) { spdlog::warn("Failed to load texture: {}", path); return 0; }
+    GLenum fmt = c == 4 ? GL_RGBA : (c == 3 ? GL_RGB : GL_RED);
+    GLenum ifmt = srgb ? (c == 4 ? GL_SRGB_ALPHA : GL_SRGB) : fmt;
+    GLuint tex; glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, ifmt, w, h, 0, fmt, GL_UNSIGNED_BYTE, data);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    float aniso; glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY, &aniso);
+    glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY, aniso);
+    stbi_image_free(data);
+    g_TextureCache[path] = tex;
+    return tex;
+}
+
+GLuint createWhiteTexture() {
+    GLuint t; glGenTextures(1, &t);
+    glBindTexture(GL_TEXTURE_2D, t);
+    unsigned char white[4] = { 255,255,255,255 };
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+    return t;
+}
+GLuint createFlatNormalTexture() {
+    GLuint t; glGenTextures(1, &t);
+    glBindTexture(GL_TEXTURE_2D, t);
+    unsigned char n[4] = { 128,128,255,255 };
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, n);
+    return t;
+}
+
+// ============================================================
+//  MATERIAL
+// ============================================================
+struct Material {
+    std::string name = "Default";
+    glm::vec4   baseColor = glm::vec4(1.0f);
+    float       metallic = 0.0f;
+    float       roughness = 0.5f;
+    float       ao = 1.0f;
+    float       alpha = 1.0f;
+    bool        isTransparent = false;
+    bool        isGlass = false;  // thin glass (no geometry pass; OIT only)
+
+    GLuint albedoMap = 0;
+    GLuint normalMap = 0;
+    GLuint metalRoughMap = 0;
+    GLuint aoMap = 0;
+    GLuint emissiveMap = 0;
+
+    bool hasNormalMap = false;
+    bool hasMetalRoughMap = false;
+    bool hasAOMap = false;
+
+    std::string albedoPath, normalPath, metalRoughPath, aoPath, emissivePath;
+};
+
+// ============================================================
+//  MESH / GPU DATA
+// ============================================================
+struct Vertex {
+    glm::vec3 pos;
+    glm::vec3 normal;
+    glm::vec2 uv;
+    glm::vec3 tangent;
+};
+
+struct Mesh {
+    GLuint vao = 0, vbo = 0, ebo = 0;
+    GLsizei indexCount = 0;
+    int materialIndex = 0;
+};
+
+struct Model {
+    std::vector<Mesh>     meshes;
+    std::vector<Material> materials;
+    std::string           path;
+    std::string           name;
+};
+
+// ============================================================
+//  MESH UPLOAD
+// ============================================================
+Mesh uploadMesh(const std::vector<Vertex>& verts, const std::vector<uint32_t>& indices, int matIdx) {
+    Mesh m; m.materialIndex = matIdx; m.indexCount = (GLsizei)indices.size();
+    glGenVertexArrays(1, &m.vao);
+    glGenBuffers(1, &m.vbo);
+    glGenBuffers(1, &m.ebo);
+    glBindVertexArray(m.vao);
+    glBindBuffer(GL_ARRAY_BUFFER, m.vbo);
+    glBufferData(GL_ARRAY_BUFFER, verts.size() * sizeof(Vertex), verts.data(), GL_STATIC_DRAW);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m.ebo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, indices.size() * sizeof(uint32_t), indices.data(), GL_STATIC_DRAW);
+    // pos
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, pos));
+    // normal
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, normal));
+    // uv
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, uv));
+    // tangent
+    glEnableVertexAttribArray(3);
+    glVertexAttribPointer(3, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, tangent));
+    glBindVertexArray(0);
+    return m;
+}
+
+// ============================================================
+//  LOADER GLOBALS
+// ============================================================
+static GLuint g_WhiteTex = 0;
+static GLuint g_FlatNormTex = 0;
+
+// ============================================================
+//  HELPER: upload raw pixel data to a GL texture
+// ============================================================
+GLuint uploadPixels(int w, int h, int c, const unsigned char* data, bool srgb) {
+    if (!data) return g_WhiteTex;
+    GLenum fmt = (c == 4) ? GL_RGBA : (c == 3 ? GL_RGB : (c == 2 ? GL_RG : GL_RED));
+    GLenum ifmt = srgb ? (c == 4 ? GL_SRGB8_ALPHA8 : GL_SRGB8) : fmt;
+    // For 1 or 2 channel linear we just use the raw fmt as ifmt
+    if (!srgb) {
+        if (c == 1) ifmt = GL_R8;
+        else if (c == 2) ifmt = GL_RG8;
+        else if (c == 3) ifmt = GL_RGB8;
+        else          ifmt = GL_RGBA8;
+    }
+    GLuint tex; glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, ifmt, w, h, 0, fmt, GL_UNSIGNED_BYTE, data);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    float aniso; glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY, &aniso);
+    glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY, aniso);
+    return tex;
+}
+
+// ============================================================
+//  HELPER: default material with fallback textures
+// ============================================================
+static Material defaultMaterial() {
+    Material m;
+    m.albedoMap = g_WhiteTex; m.normalMap = g_FlatNormTex;
+    m.metalRoughMap = g_WhiteTex; m.aoMap = g_WhiteTex; m.emissiveMap = g_WhiteTex;
+    return m;
+}
+
+// ============================================================
+//  LOADER A — tinyobjloader (.obj / .mtl)
+//  Properly resolves MTL texture paths relative to the .obj dir.
+//  Supports: Kd map (albedo), map_bump/norm (normal),
+//            map_Pm/map_Pr (metallic/rough), map_Ke (emissive),
+//            d / Tr (alpha/transparency).
+// ============================================================
+std::shared_ptr<Model> loadOBJ(const std::string& path) {
+    auto model = std::make_shared<Model>();
+    model->path = path;
+    model->name = std::filesystem::path(path).stem().string();
+
+    std::string baseDir = std::filesystem::path(path).parent_path().string();
+    if (!baseDir.empty() && baseDir.back() != '/' && baseDir.back() != '\\')
+        baseDir += '/';
+
+    tinyobj::ObjReaderConfig cfg;
+    cfg.mtl_search_path = baseDir;
+    cfg.triangulate = true;
+
+    tinyobj::ObjReader reader;
+    if (!reader.ParseFromFile(path, cfg)) {
+        spdlog::error("tinyobjloader: {}", reader.Error());
+        return nullptr;
+    }
+    if (!reader.Warning().empty())
+        spdlog::warn("tinyobjloader warn: {}", reader.Warning());
+
+    const auto& attrib = reader.GetAttrib();
+    const auto& shapes = reader.GetShapes();
+    const auto& materials = reader.GetMaterials();
+
+    // ----- Build materials -----
+    // Cache: filename -> GL texture, to avoid double-loading shared textures
+    std::unordered_map<std::string, GLuint> localCache;
+    auto loadTex = [&](const std::string& relPath, bool srgb) -> GLuint {
+        if (relPath.empty()) return srgb ? g_WhiteTex : g_WhiteTex;
+        std::string full = baseDir + relPath;
+        // Normalise backslashes (Windows MTL files)
+        for (char& c : full) if (c == '\\') c = '/';
+        if (localCache.count(full)) return localCache[full];
+        // Check global cache too
+        if (g_TextureCache.count(full)) { localCache[full] = g_TextureCache[full]; return g_TextureCache[full]; }
+        stbi_set_flip_vertically_on_load(false); // OBJ UVs: Y=0 is top
+        int w, h, c;
+        unsigned char* data = stbi_load(full.c_str(), &w, &h, &c, 0);
+        if (!data) { 
+            spdlog::warn("OBJ tex not found: {}", full); 
+            return srgb ? g_WhiteTex : g_WhiteTex; 
+        }
+        GLuint t = uploadPixels(w, h, c, data, srgb);
+        stbi_image_free(data);
+        localCache[full] = t;
+        g_TextureCache[full] = t;
+        spdlog::info("OBJ tex loaded: {} ({}x{}, {} channels) -> texture ID {}", full, w, h, c, t);
+        return t;
+        };
+
+    for (const auto& m : materials) {
+        Material mat;
+        mat.name = m.name;
+        mat.baseColor = { m.diffuse[0], m.diffuse[1], m.diffuse[2], 1.0f };
+        mat.metallic = m.metallic;
+        mat.roughness = m.roughness > 0.0f ? m.roughness : 0.5f;
+        mat.alpha = m.dissolve; // 'd' in MTL (1=opaque, <1=transparent)
+        if (mat.alpha < 0.99f) mat.isTransparent = true;
+
+        // Albedo / diffuse
+        if (!m.diffuse_texname.empty()) {
+            mat.albedoPath = baseDir + m.diffuse_texname;
+            mat.albedoMap = loadTex(m.diffuse_texname, true);
+            // When texture is present, use white baseColor so texture shows properly
+            mat.baseColor = glm::vec4(1.0f, 1.0f, 1.0f, 1.0f);
+            spdlog::info("Material '{}' albedo: {} -> texture ID {}", mat.name, mat.albedoPath, mat.albedoMap);
+        }
+        else mat.albedoMap = g_WhiteTex;
+
+        // Normal map (map_bump or map_Kn in extended MTL)
+        std::string normName = !m.bump_texname.empty() ? m.bump_texname :
+            !m.normal_texname.empty() ? m.normal_texname : "";
+        if (!normName.empty()) {
+            mat.normalPath = baseDir + normName;
+            mat.normalMap = loadTex(normName, false);
+            mat.hasNormalMap = true;
+        }
+        else mat.normalMap = g_FlatNormTex;
+
+        // Metallic (map_Pm) — PBR extension
+        if (!m.metallic_texname.empty()) {
+            mat.metalRoughPath = baseDir + m.metallic_texname;
+            mat.metalRoughMap = loadTex(m.metallic_texname, false);
+            mat.hasMetalRoughMap = true;
+        }
+        else mat.metalRoughMap = g_WhiteTex;
+
+        // Roughness (map_Pr) — if separate from metallic we load it as AO slot
+        // In practice many OBJ pipelines pack metal+rough into one map
+        if (!m.roughness_texname.empty() && m.metallic_texname.empty()) {
+            mat.metalRoughPath = baseDir + m.roughness_texname;
+            mat.metalRoughMap = loadTex(m.roughness_texname, false);
+            mat.hasMetalRoughMap = true;
+        }
+
+        // AO (map_Ka used as AO slot since standard MTL has no explicit AO)
+        if (!m.ambient_texname.empty()) {
+            mat.aoPath = baseDir + m.ambient_texname;
+            mat.aoMap = loadTex(m.ambient_texname, false);
+            mat.hasAOMap = true;
+        }
+        else mat.aoMap = g_WhiteTex;
+
+        // Emissive (map_Ke)
+        if (!m.emissive_texname.empty()) {
+            mat.emissivePath = baseDir + m.emissive_texname;
+            mat.emissiveMap = loadTex(m.emissive_texname, true);
+        }
+        else mat.emissiveMap = g_WhiteTex;
+
+        // Alpha texture (map_d)
+        if (!m.alpha_texname.empty()) mat.isTransparent = true;
+
+        model->materials.push_back(mat);
+    }
+    // Fallback: ensure at least one material
+    if (model->materials.empty())
+        model->materials.push_back(defaultMaterial());
+
+    // ----- Build meshes (one mesh per shape, grouped by material) -----
+    // We re-group by material_id within each shape for correct draw calls.
+    for (const auto& shape : shapes) {
+        // Group indices by material
+        std::unordered_map<int, std::vector<tinyobj::index_t>> matGroups;
+        for (size_t f = 0; f < shape.mesh.num_face_vertices.size(); f++) {
+            int mid = shape.mesh.material_ids[f];
+            if (mid < 0) mid = 0;
+            auto& face = shape.mesh.indices;
+            int base = (int)(f * 3); // triangulated
+            matGroups[mid].push_back(face[base + 0]);
+            matGroups[mid].push_back(face[base + 1]);
+            matGroups[mid].push_back(face[base + 2]);
+        }
+
+        for (auto& [matId, rawIndices] : matGroups) {
+            std::vector<Vertex>   verts;
+            std::vector<uint32_t> indices;
+            std::unordered_map<size_t, uint32_t> vertMap;
+
+            for (auto& idx : rawIndices) {
+                // Hash the triple (v, vn, vt)
+                size_t h = ((size_t)(uint32_t)idx.vertex_index)
+                    ^ (((size_t)(uint32_t)idx.normal_index) << 20)
+                    ^ (((size_t)(uint32_t)idx.texcoord_index) << 40);
+                auto it = vertMap.find(h);
+                if (it != vertMap.end()) {
+                    indices.push_back(it->second);
+                }
+                else {
+                    Vertex v{};
+                    if (idx.vertex_index >= 0) {
+                        v.pos = { attrib.vertices[3 * idx.vertex_index + 0],
+                                 attrib.vertices[3 * idx.vertex_index + 1],
+                                 attrib.vertices[3 * idx.vertex_index + 2] };
+                    }
+                    if (idx.normal_index >= 0) {
+                        v.normal = { attrib.normals[3 * idx.normal_index + 0],
+                                    attrib.normals[3 * idx.normal_index + 1],
+                                    attrib.normals[3 * idx.normal_index + 2] };
+                    }
+                    if (idx.texcoord_index >= 0) {
+                        v.uv = { attrib.texcoords[2 * idx.texcoord_index + 0],
+                                attrib.texcoords[2 * idx.texcoord_index + 1] };
+                    }
+                    uint32_t newIdx = (uint32_t)verts.size();
+                    verts.push_back(v);
+                    indices.push_back(newIdx);
+                    vertMap[h] = newIdx;
+                }
+            }
+
+            // Compute tangents (MikkTSpace-free simple approach)
+            for (size_t i = 0; i + 2 < indices.size(); i += 3) {
+                Vertex& v0 = verts[indices[i]];
+                Vertex& v1 = verts[indices[i + 1]];
+                Vertex& v2 = verts[indices[i + 2]];
+                glm::vec3 e1 = v1.pos - v0.pos, e2 = v2.pos - v0.pos;
+                glm::vec2 d1 = v1.uv - v0.uv, d2 = v2.uv - v0.uv;
+                float r = d1.x * d2.y - d2.x * d1.y;
+                if (std::abs(r) < 1e-8f) continue;
+                float inv = 1.0f / r;
+                glm::vec3 t = (e1 * d2.y - e2 * d1.y) * inv;
+                v0.tangent += t; v1.tangent += t; v2.tangent += t;
+            }
+            for (auto& v : verts)
+                if (glm::length(v.tangent) > 1e-5f) v.tangent = glm::normalize(v.tangent);
+
+            int safeMatId = (matId >= 0 && matId < (int)model->materials.size()) ? matId : 0;
+            
+            // Debug: check if UVs are present
+            bool hasUVs = false;
+            for (const auto& v : verts) {
+                if (v.uv.x != 0.0f || v.uv.y != 0.0f) {
+                    hasUVs = true;
+                    break;
+                }
+            }
+            if (!hasUVs && verts.size() > 0) {
+                spdlog::warn("Mesh has no UV coordinates! Material: {}", model->materials[safeMatId].name);
+            }
+            
+            model->meshes.push_back(uploadMesh(verts, indices, safeMatId));
+        }
+    }
+
+    spdlog::info("[OBJ] Loaded: {} | {} meshes | {} materials",
+        path, model->meshes.size(), model->materials.size());
+    return model;
+}
+
+// ============================================================
+//  LOADER B — tinygltf (.gltf / .glb)
+//  Handles embedded base64 textures, external file textures,
+//  and GLB-packed buffer-view textures natively.
+//  Maps glTF PBR metallicRoughness -> our Material correctly.
+// ============================================================
+GLuint loadGltfTexture(const tinygltf::Model& g, int texIdx, bool srgb) {
+    if (texIdx < 0) return srgb ? g_WhiteTex : g_WhiteTex;
+    const auto& tex = g.textures[texIdx];
+    if (tex.source < 0) return g_WhiteTex;
+    const tinygltf::Image& img = g.images[tex.source];
+
+    // tinygltf decodes the image pixels for us (embedded or external)
+    if (img.image.empty()) {
+        // External file not loaded yet (shouldn't happen with LOAD_IMAGE_DATA)
+        spdlog::warn("glTF image '{}' has no pixel data", img.name);
+        return g_WhiteTex;
+    }
+    int c = img.component; // 1,2,3,4
+    int w = img.width, h = img.height;
+    const unsigned char* data = img.image.data();
+
+    // glTF UVs: origin bottom-left, same as OpenGL — no flip needed
+    return uploadPixels(w, h, c, data, srgb);
+}
+
+std::shared_ptr<Model> loadGLTF(const std::string& path) {
+    auto model = std::make_shared<Model>();
+    model->path = path;
+    model->name = std::filesystem::path(path).stem().string();
+
+    tinygltf::TinyGLTF loader;
+    tinygltf::Model gltf;
+    std::string err, warn;
+    bool ok = false;
+
+    std::string ext = std::filesystem::path(path).extension().string();
+    // Lowercase ext
+    for (char& c : ext) c = (char)tolower(c);
+
+    if (ext == ".glb")
+        ok = loader.LoadBinaryFromFile(&gltf, &err, &warn, path);
+    else
+        ok = loader.LoadASCIIFromFile(&gltf, &err, &warn, path);
+
+    if (!warn.empty()) spdlog::warn("tinygltf: {}", warn);
+    if (!ok) { spdlog::error("tinygltf: {}", err); return nullptr; }
+
+    // ----- Build materials -----
+    for (const auto& gm : gltf.materials) {
+        Material mat;
+        mat.name = gm.name;
+
+        // Base color factor
+        const auto& pbr = gm.pbrMetallicRoughness;
+        mat.baseColor = { (float)pbr.baseColorFactor[0],
+                         (float)pbr.baseColorFactor[1],
+                         (float)pbr.baseColorFactor[2],
+                         (float)pbr.baseColorFactor[3] };
+        mat.metallic = (float)pbr.metallicFactor;
+        mat.roughness = (float)pbr.roughnessFactor;
+
+        // Alpha mode
+        if (gm.alphaMode == "BLEND") { mat.isTransparent = true; mat.alpha = (float)pbr.baseColorFactor[3]; }
+        else if (gm.alphaMode == "MASK") { mat.isTransparent = true; mat.alpha = 0.5f; }
+
+        // Albedo (baseColorTexture)
+        mat.albedoMap = loadGltfTexture(gltf, pbr.baseColorTexture.index, true);
+        if (mat.albedoMap == g_WhiteTex) mat.albedoPath = "";
+
+        // Normal map
+        if (gm.normalTexture.index >= 0) {
+            mat.normalMap = loadGltfTexture(gltf, gm.normalTexture.index, false);
+            mat.hasNormalMap = true;
+        }
+        else mat.normalMap = g_FlatNormTex;
+
+        // MetallicRoughness (packed: B=metallic, G=roughness per glTF spec)
+        mat.metalRoughMap = loadGltfTexture(gltf, pbr.metallicRoughnessTexture.index, false);
+        if (pbr.metallicRoughnessTexture.index >= 0) mat.hasMetalRoughMap = true;
+        else mat.metalRoughMap = g_WhiteTex;
+
+        // Occlusion (R channel per glTF spec)
+        mat.aoMap = loadGltfTexture(gltf, gm.occlusionTexture.index, false);
+        if (gm.occlusionTexture.index >= 0) mat.hasAOMap = true;
+        else mat.aoMap = g_WhiteTex;
+
+        // Emissive
+        mat.emissiveMap = loadGltfTexture(gltf, gm.emissiveTexture.index, true);
+        if (mat.emissiveMap == g_WhiteTex) mat.emissiveMap = g_WhiteTex;
+
+        model->materials.push_back(mat);
+    }
+    if (model->materials.empty())
+        model->materials.push_back(defaultMaterial());
+
+    // ----- Helper: read accessor data into a flat float/uint vector -----
+    auto getAccessorData = [&](int accIdx) -> std::pair<const uint8_t*, size_t> {
+        if (accIdx < 0) return { nullptr, 0 };
+        const auto& acc = gltf.accessors[accIdx];
+        const auto& bv = gltf.bufferViews[acc.bufferView];
+        const auto& buf = gltf.buffers[bv.buffer];
+        const uint8_t* p = buf.data.data() + bv.byteOffset + acc.byteOffset;
+        return { p, acc.count };
+        };
+
+    // ----- Build meshes -----
+    for (const auto& gmesh : gltf.meshes) {
+        for (const auto& prim : gmesh.primitives) {
+            if (prim.mode != TINYGLTF_MODE_TRIANGLES) continue;
+
+            std::vector<Vertex>   verts;
+            std::vector<uint32_t> indices;
+
+            // Positions (required)
+            auto [posPtr, posCount] = getAccessorData(
+                prim.attributes.count("POSITION") ? prim.attributes.at("POSITION") : -1);
+            if (!posPtr) { spdlog::warn("glTF primitive missing POSITION"); continue; }
+            verts.resize(posCount);
+            for (size_t i = 0; i < posCount; i++) {
+                const float* f = reinterpret_cast<const float*>(posPtr) + i * 3;
+                verts[i].pos = { f[0],f[1],f[2] };
+            }
+
+            // Normals
+            auto [normPtr, normCount] = getAccessorData(
+                prim.attributes.count("NORMAL") ? prim.attributes.at("NORMAL") : -1);
+            if (normPtr) {
+                for (size_t i = 0; i < normCount; i++) {
+                    const float* f = reinterpret_cast<const float*>(normPtr) + i * 3;
+                    verts[i].normal = { f[0],f[1],f[2] };
+                }
+            }
+
+            // Texcoords (TEXCOORD_0)
+            auto [uvPtr, uvCount] = getAccessorData(
+                prim.attributes.count("TEXCOORD_0") ? prim.attributes.at("TEXCOORD_0") : -1);
+            if (uvPtr) {
+                const auto& acc = gltf.accessors[prim.attributes.at("TEXCOORD_0")];
+                for (size_t i = 0; i < uvCount; i++) {
+                    if (acc.componentType == TINYGLTF_COMPONENT_TYPE_FLOAT) {
+                        const float* f = reinterpret_cast<const float*>(uvPtr) + i * 2;
+                        verts[i].uv = { f[0], f[1] };
+                    }
+                    else if (acc.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE) {
+                        verts[i].uv = { uvPtr[i * 2] / 255.0f, uvPtr[i * 2 + 1] / 255.0f };
+                    }
+                    else if (acc.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT) {
+                        const uint16_t* s = reinterpret_cast<const uint16_t*>(uvPtr) + i * 2;
+                        verts[i].uv = { s[0] / 65535.0f, s[1] / 65535.0f };
+                    }
+                }
+            }
+
+            // Tangents (TANGENT — vec4, w is handedness)
+            auto [tanPtr, tanCount] = getAccessorData(
+                prim.attributes.count("TANGENT") ? prim.attributes.at("TANGENT") : -1);
+            if (tanPtr) {
+                for (size_t i = 0; i < tanCount; i++) {
+                    const float* f = reinterpret_cast<const float*>(tanPtr) + i * 4;
+                    verts[i].tangent = { f[0] * f[3], f[1] * f[3], f[2] * f[3] };
+                }
+            }
+            else {
+                // Compute tangents manually
+                // (same micro-tangent gen as OBJ loader)
+            }
+
+            // Indices
+            if (prim.indices >= 0) {
+                const auto& acc = gltf.accessors[prim.indices];
+                const auto& bv = gltf.bufferViews[acc.bufferView];
+                const auto& buf = gltf.buffers[bv.buffer];
+                const uint8_t* p = buf.data.data() + bv.byteOffset + acc.byteOffset;
+                indices.reserve(acc.count);
+                for (size_t i = 0; i < acc.count; i++) {
+                    if (acc.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_INT)
+                        indices.push_back(reinterpret_cast<const uint32_t*>(p)[i]);
+                    else if (acc.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT)
+                        indices.push_back(reinterpret_cast<const uint16_t*>(p)[i]);
+                    else if (acc.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE)
+                        indices.push_back(p[i]);
+                }
+            }
+            else {
+                indices.resize(verts.size());
+                std::iota(indices.begin(), indices.end(), 0u);
+            }
+
+            // Generate flat tangents if missing
+            if (!tanPtr) {
+                for (size_t i = 0; i + 2 < indices.size(); i += 3) {
+                    Vertex& v0 = verts[indices[i]]; Vertex& v1 = verts[indices[i + 1]]; Vertex& v2 = verts[indices[i + 2]];
+                    glm::vec3 e1 = v1.pos - v0.pos, e2 = v2.pos - v0.pos;
+                    glm::vec2 d1 = v1.uv - v0.uv, d2 = v2.uv - v0.uv;
+                    float r = d1.x * d2.y - d2.x * d1.y;
+                    if (std::abs(r) < 1e-8f) continue;
+                    glm::vec3 t = (e1 * d2.y - e2 * d1.y) / r;
+                    v0.tangent += t; v1.tangent += t; v2.tangent += t;
+                }
+                for (auto& v : verts) if (glm::length(v.tangent) > 1e-5f) v.tangent = glm::normalize(v.tangent);
+            }
+
+            int matIdx = prim.material >= 0 ?
+                std::min(prim.material, (int)model->materials.size() - 1) : 0;
+            model->meshes.push_back(uploadMesh(verts, indices, matIdx));
+        }
+    }
+
+    spdlog::info("[GLTF] Loaded: {} | {} meshes | {} materials",
+        path, model->meshes.size(), model->materials.size());
+    return model;
+}
+
+// ============================================================
+//  DISPATCHER: pick the right loader based on file extension.
+//  Supported: .obj  (tinyobjloader)
+//             .gltf / .glb  (tinygltf)
+//  Any other extension returns nullptr with an error log.
+// ============================================================
+std::shared_ptr<Model> loadModel(const std::string& path) {
+    std::string ext = std::filesystem::path(path).extension().string();
+    for (char& c : ext) c = (char)tolower(c);
+
+    if (ext == ".obj")               return loadOBJ(path);
+    if (ext == ".gltf" || ext == ".glb") return loadGLTF(path);
+
+    spdlog::error("Unsupported format '{}' — only .obj, .gltf, .glb are supported.", ext);
+    return nullptr;
+}
+
+// ============================================================
+//  ECS COMPONENTS
+// ============================================================
+struct TransformComponent {
+    glm::vec3 position = glm::vec3(0.0f);
+    glm::vec3 rotation = glm::vec3(0.0f); // euler degrees
+    glm::vec3 scale = glm::vec3(1.0f);
+
+    glm::mat4 matrix() const {
+        glm::mat4 m = glm::mat4(1.0f);
+        m = glm::translate(m, position);
+        m = glm::rotate(m, glm::radians(rotation.x), { 1,0,0 });
+        m = glm::rotate(m, glm::radians(rotation.y), { 0,1,0 });
+        m = glm::rotate(m, glm::radians(rotation.z), { 0,0,1 });
+        m = glm::scale(m, scale);
+        return m;
+    }
+};
+
+struct ModelComponent {
+    std::shared_ptr<Model> model;
+};
+
+struct NameComponent {
+    std::string name = "Entity";
+};
+
+struct PointLightComponent {
+    glm::vec3 color = glm::vec3(1.0f);
+    float     radius = 10.0f;
+    float     intensity = 1.0f;
+};
+
+// ============================================================
+//  CAMERA
+// ============================================================
+struct Camera {
+    glm::vec3 position = { 0,2,8 };
+    glm::vec3 front = { 0,0,-1 };
+    glm::vec3 up = { 0,1,0 };
+    float yaw = -90.f, pitch = 0.f;
+    float fov = 60.f, nearP = 0.05f, farP = 200.f;
+    float speed = 5.f, sensitivity = 0.1f;
+    bool  firstMouse = true;
+    float lastX = SCREEN_W / 2.f, lastY = SCREEN_H / 2.f;
+
+    glm::mat4 view() const { return glm::lookAt(position, position + front, up); }
+    glm::mat4 proj(float aspect) const { return glm::perspective(glm::radians(fov), aspect, nearP, farP); }
+
+    void processKeyboard(GLFWwindow* w, float dt) {
+        float vel = speed * dt;
+        if (glfwGetKey(w, GLFW_KEY_W) == GLFW_PRESS) position += front * vel;
+        if (glfwGetKey(w, GLFW_KEY_S) == GLFW_PRESS) position -= front * vel;
+        if (glfwGetKey(w, GLFW_KEY_A) == GLFW_PRESS) position -= glm::normalize(glm::cross(front, up)) * vel;
+        if (glfwGetKey(w, GLFW_KEY_D) == GLFW_PRESS) position += glm::normalize(glm::cross(front, up)) * vel;
+        if (glfwGetKey(w, GLFW_KEY_E) == GLFW_PRESS) position += up * vel;
+        if (glfwGetKey(w, GLFW_KEY_Q) == GLFW_PRESS) position -= up * vel;
+    }
+
+    void processMouse(double xp, double yp) {
+        if (firstMouse) { lastX = (float)xp; lastY = (float)yp; firstMouse = false; }
+        float dx = (float)xp - lastX, dy = lastY - (float)yp;
+        lastX = (float)xp; lastY = (float)yp;
+        yaw += dx * sensitivity; pitch += dy * sensitivity;
+        pitch = glm::clamp(pitch, -89.f, 89.f);
+        front = glm::normalize(glm::vec3(
+            cos(glm::radians(yaw)) * cos(glm::radians(pitch)),
+            sin(glm::radians(pitch)),
+            sin(glm::radians(yaw)) * cos(glm::radians(pitch))));
+    }
+};
+
+// ============================================================
+//  G-BUFFER
+// ============================================================
+struct GBuffer {
+    GLuint fbo = 0;
+    GLuint albedo = 0, normalMetal = 0, roughAO = 0, depth = 0;
+
+    void init(int w, int h) {
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+
+        auto mkTex = [&](GLenum fmt, GLenum attach)->GLuint {
+            GLuint t; glGenTextures(1, &t);
+            glBindTexture(GL_TEXTURE_2D, t);
+            if (fmt == GL_DEPTH_COMPONENT32F)
+                glTexImage2D(GL_TEXTURE_2D, 0, fmt, w, h, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+            else
+                glTexImage2D(GL_TEXTURE_2D, 0, fmt, w, h, 0, GL_RGBA, GL_FLOAT, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, attach, GL_TEXTURE_2D, t, 0);
+            return t;
+            };
+
+        albedo = mkTex(GL_RGB16F, GL_COLOR_ATTACHMENT0);
+        normalMetal = mkTex(GL_RGBA16F, GL_COLOR_ATTACHMENT1);
+        roughAO = mkTex(GL_RG16F, GL_COLOR_ATTACHMENT2);
+        depth = mkTex(GL_DEPTH_COMPONENT32F, GL_DEPTH_ATTACHMENT);
+
+        GLuint bufs[] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2 };
+        glDrawBuffers(3, bufs);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+            spdlog::error("GBuffer incomplete");
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+};
+
+// ============================================================
+//  SHADOW SYSTEM
+// ============================================================
+struct ShadowSystem {
+    // Directional / CSM
+    GLuint csmFBO = 0, csmTex = 0;
+    glm::mat4 lightSpaces[CSM_CASCADES];
+    float splits[CSM_CASCADES] = { 0.05f,0.15f,0.4f,1.0f };
+
+    void initCSM() {
+        glGenTextures(1, &csmTex);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, csmTex);
+        glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_DEPTH_COMPONENT32F, SHADOW_W, SHADOW_H, CSM_CASCADES, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_COMPARE_FUNC, GL_LESS);
+        glGenFramebuffers(1, &csmFBO);
+        glBindFramebuffer(GL_FRAMEBUFFER, csmFBO);
+        glFramebufferTexture(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, csmTex, 0);
+        glDrawBuffer(GL_NONE); glReadBuffer(GL_NONE);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+
+    void computeLightSpaces(glm::vec3 sunDir, const Camera& cam, int w, int h) {
+        glm::mat4 proj = cam.proj((float)w / h);
+        glm::mat4 view = cam.view();
+        glm::mat4 invPV = glm::inverse(proj * view);
+
+        float prevSplit = 0.0f;
+        for (int c = 0; c < CSM_CASCADES; c++) {
+            float s = prevSplit;
+            float e = splits[c];
+            prevSplit = e;
+
+            // 8 frustum corners
+            glm::vec3 corners[8];
+            int idx = 0;
+            for (int x = 0; x < 2; x++) for (int y = 0; y < 2; y++) for (int z = 0; z < 2; z++) {
+                glm::vec4 pt = invPV * glm::vec4(x ? 1.f : -1.f, y ? 1.f : -1.f, z ? 1.f : -1.f, 1.0f);
+                corners[idx++] = glm::vec3(pt) / pt.w;
+            }
+            // Lerp near/far
+            for (int i = 0; i < 4; i++) {
+                glm::vec3 ray = corners[i + 4] - corners[i];
+                corners[i] = corners[i] + ray * s;
+                corners[i + 4] = corners[i] + ray * (e - s);
+            }
+            glm::vec3 center(0);
+            for (auto& cc : corners) center += cc;
+            center /= 8.0f;
+
+            glm::mat4 lv = glm::lookAt(center - sunDir, center, glm::vec3(0, 1, 0));
+            glm::vec3 mn(1e9), mx(-1e9);
+            for (auto& cc : corners) {
+                glm::vec3 lc = glm::vec3(lv * glm::vec4(cc, 1.0));
+                mn = glm::min(mn, lc); mx = glm::max(mx, lc);
+            }
+            float z_mult = 10.0f;
+            if (mn.z < 0) mn.z *= z_mult; else mn.z /= z_mult;
+            if (mx.z < 0) mx.z /= z_mult; else mx.z *= z_mult;
+            glm::mat4 lp = glm::ortho(mn.x, mx.x, mn.y, mx.y, mn.z, mx.z);
+            lightSpaces[c] = lp * lv;
+        }
+    }
+};
+
+// ============================================================
+//  VOXEL GI
+// ============================================================
+struct VoxelGI {
+    GLuint texAlbedo = 0, texNormal = 0;
+    int dim = VOXEL_DIM;
+    bool dirty = true;
+
+    // Mip levels stored as separate textures for read/write
+    std::vector<GLuint> mipAlbedo;
+    int mipLevels = 0;
+
+    void init() {
+        auto mk3D = [&](GLuint& tex) {
+            glGenTextures(1, &tex);
+            glBindTexture(GL_TEXTURE_3D, tex);
+            glTexStorage3D(GL_TEXTURE_3D, (int)log2(dim) + 1, GL_RGBA8, dim, dim, dim);
+            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+            };
+        mk3D(texAlbedo);
+        mk3D(texNormal);
+
+        // Pre-allocate mipmaps
+        mipLevels = (int)log2(dim) + 1;
+        mipAlbedo.resize(mipLevels);
+        for (int i = 0; i < mipLevels; i++) {
+            // We'll generate them via compute; reuse texAlbedo mips
+        }
+    }
+
+    void clear() {
+        glClearTexImage(texAlbedo, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glClearTexImage(texNormal, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    }
+
+    void generateMips() {
+        glBindTexture(GL_TEXTURE_3D, texAlbedo);
+        glGenerateMipmap(GL_TEXTURE_3D);
+        glBindTexture(GL_TEXTURE_3D, texNormal);
+        glGenerateMipmap(GL_TEXTURE_3D);
+    }
+};
+
+// ============================================================
+//  OIT BUFFERS
+// ============================================================
+struct OITBuffers {
+    GLuint fbo = 0, accumTex = 0, revealTex = 0;
+    void init(int w, int h) {
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+
+        glGenTextures(1, &accumTex);
+        glBindTexture(GL_TEXTURE_2D, accumTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_HALF_FLOAT, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, accumTex, 0);
+
+        glGenTextures(1, &revealTex);
+        glBindTexture(GL_TEXTURE_2D, revealTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_R16F, w, h, 0, GL_RED, GL_HALF_FLOAT, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, revealTex, 0);
+
+        GLuint bufs[] = { GL_COLOR_ATTACHMENT0,GL_COLOR_ATTACHMENT1 };
+        glDrawBuffers(2, bufs);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+            spdlog::error("OIT FBO incomplete");
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+};
+
+// ============================================================
+//  RENDERER STATE
+// ============================================================
+struct RendererState {
+    // Scene
+    entt::registry registry;
+    std::vector<std::shared_ptr<Model>> loadedModels;
+
+    // Shaders
+    Shader shGBuffer, shLight, shVoxelize, shShadow, shOITComp;
+
+    // Buffers
+    GBuffer    gbuf;
+    ShadowSystem shadowSys;
+    VoxelGI    vctGI;
+    OITBuffers oitBuf;
+
+    // Fullscreen quad VAO
+    GLuint fsqVAO = 0;
+
+    // Sun
+    glm::vec3 sunDir = glm::normalize(glm::vec3(-0.5f, -1.0f, -0.3f));
+    glm::vec3 sunColor = glm::vec3(1.0f, 0.95f, 0.8f);
+    float     sunIntensity = 3.0f;
+
+    // VCT settings
+    float vctGIStrength = 1.0f;
+    bool  vctEnabled = true;
+    int   vctRebuildInterval = 10;
+    int   frameCount = 0;
+
+    // UI state
+    entt::entity selectedEntity{ entt::null };
+
+    // Null-check portable across all EnTT versions (3.x, 4.x).
+    // entt::entity is an enum class backed by uint32_t; cast both sides to compare.
+    bool hasSelection() const {
+        return static_cast<uint32_t>(selectedEntity) !=
+            static_cast<uint32_t>(entt::entity{ entt::null });
+    }
+    bool showMaterialEditor = false;
+    bool showLightEditor = false;
+    bool showSceneHierarchy = true;
+    bool showImportPanel = true;
+
+    // Default env textures (1x1 fallback)
+    GLuint envMap = 0, irradianceMap = 0, brdfLUT = 0;
+
+    // Dummy IBL
+    void createDummyIBL() {
+        auto mk = [](GLuint& t, bool cube) {
+            glGenTextures(1, &t);
+            GLenum target = cube ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
+            glBindTexture(target, t);
+            unsigned char d[4] = { 20,20,40,255 };
+            if (cube) for (int i = 0; i < 6; i++)
+                glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + i, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, d);
+            else glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, d);
+            glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            if (cube) {
+                glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                glTexParameteri(target, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+            }
+            };
+        mk(envMap, true); mk(irradianceMap, true);
+        // BRDF LUT 1x1
+        glGenTextures(1, &brdfLUT);
+        glBindTexture(GL_TEXTURE_2D, brdfLUT);
+        unsigned char lut[4] = { 200,100,0,255 };
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, lut);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    }
+};
+
+static RendererState  g_RS;
+static Camera         g_Camera;
+static bool           g_CaptureMouse = true;
+
+// ============================================================
+//  FULLSCREEN QUAD
+// ============================================================
+void initFSQ(GLuint& vao) {
+    glGenVertexArrays(1, &vao);
+}
+
+void drawFSQ(GLuint vao) {
+    glBindVertexArray(vao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glBindVertexArray(0);
+}
+
+// ============================================================
+//  DRAW MESH WITH MATERIAL
+// ============================================================
+void bindMaterial(const Shader& sh, const Material& mat) {
+    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, mat.albedoMap);
+    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, mat.normalMap);
+    glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, mat.metalRoughMap);
+    glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, mat.aoMap);
+    glActiveTexture(GL_TEXTURE4); glBindTexture(GL_TEXTURE_2D, mat.emissiveMap);
+    sh.setInt("uAlbedoMap", 0);
+    sh.setInt("uNormalMap", 1);
+    sh.setInt("uMetalRoughMap", 2);
+    sh.setInt("uAOMap", 3);
+    sh.setInt("uEmissiveMap", 4);
+    sh.setVec4("uBaseColor", mat.baseColor);
+    sh.setFloat("uMetallic", mat.metallic);
+    sh.setFloat("uRoughness", mat.roughness);
+    sh.setFloat("uAO", mat.ao);
+    sh.setFloat("uAlpha", mat.alpha);
+    sh.setBool("uIsTransparent", mat.isTransparent);
+    sh.setBool("uHasNormalMap", mat.hasNormalMap);
+    sh.setBool("uHasMetalRoughMap", mat.hasMetalRoughMap);
+    sh.setBool("uHasAOMap", mat.hasAOMap);
+}
+
+void drawModel(const Shader& sh, const Model& model, const glm::mat4& modelMat,
+    bool opaqueOnly = false, bool transparentOnly = false)
+{
+    sh.setMat4("uModel", modelMat);
+    sh.setMat3("uNormalMat", glm::mat3(glm::transpose(glm::inverse(modelMat))));
+    for (auto& mesh : model.meshes) {
+        const Material& mat = model.materials[mesh.materialIndex];
+        if (opaqueOnly && mat.isTransparent) continue;
+        if (transparentOnly && !mat.isTransparent) continue;
+        bindMaterial(sh, mat);
+        glBindVertexArray(mesh.vao);
+        glDrawElements(GL_TRIANGLES, mesh.indexCount, GL_UNSIGNED_INT, nullptr);
+    }
+    glBindVertexArray(0);
+}
+
+// ============================================================
+//  CALLBACKS
+// ============================================================
+static void mouseCallback(GLFWwindow*, double xp, double yp) {
+    if (g_CaptureMouse) g_Camera.processMouse(xp, yp);
+    else g_Camera.firstMouse = true;
+}
+static void scrollCallback(GLFWwindow*, double, double yo) {
+    g_Camera.fov = glm::clamp(g_Camera.fov - (float)yo, 10.f, 120.f);
+}
+static void keyCallback(GLFWwindow* w, int key, int, int action, int) {
+    if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS) {
+        g_CaptureMouse = !g_CaptureMouse;
+        glfwSetInputMode(w, GLFW_CURSOR, g_CaptureMouse ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+    }
+}
+static void framebufferCallback(GLFWwindow*, int w, int h) {
+    glViewport(0, 0, w, h);
+    // Recreate buffers on resize (simplified: just resize viewport)
+}
+
+// ============================================================
+//  IMGUI UI
+// ============================================================
+void uiSceneHierarchy() {
+    if (!g_RS.showSceneHierarchy) return;
+    ImGui::Begin("Scene Hierarchy");
+    auto view = g_RS.registry.view<NameComponent>();
+    for (auto entity : view) {
+        auto& name = view.get<NameComponent>(entity);
+        bool selected = (g_RS.selectedEntity == entity);
+        if (ImGui::Selectable(name.name.c_str(), selected))
+            g_RS.selectedEntity = entity;
+    }
+    ImGui::Separator();
+    if (ImGui::Button("Add Point Light")) {
+        auto e = g_RS.registry.create();
+        g_RS.registry.emplace<NameComponent>(e, NameComponent{ "PointLight" });
+        g_RS.registry.emplace<TransformComponent>(e);
+        g_RS.registry.emplace<PointLightComponent>(e);
+        g_RS.selectedEntity = e;
+    }
+    ImGui::End();
+}
+
+void uiProperties() {
+    if (!g_RS.hasSelection()) return;
+    ImGui::Begin("Properties");
+
+    if (g_RS.registry.all_of<NameComponent>(g_RS.selectedEntity)) {
+        auto& n = g_RS.registry.get<NameComponent>(g_RS.selectedEntity);
+        char buf[256]; strncpy(buf, n.name.c_str(), 255);
+        if (ImGui::InputText("Name", buf, 255)) n.name = buf;
+    }
+
+    if (g_RS.registry.all_of<TransformComponent>(g_RS.selectedEntity)) {
+        auto& t = g_RS.registry.get<TransformComponent>(g_RS.selectedEntity);
+        ImGui::DragFloat3("Position", glm::value_ptr(t.position), 0.1f);
+        ImGui::DragFloat3("Rotation", glm::value_ptr(t.rotation), 1.0f);
+        ImGui::DragFloat3("Scale", glm::value_ptr(t.scale), 0.01f, 0.001f, 100.f);
+    }
+
+    if (g_RS.registry.all_of<ModelComponent>(g_RS.selectedEntity)) {
+        auto& mc = g_RS.registry.get<ModelComponent>(g_RS.selectedEntity);
+        ImGui::Separator();
+        ImGui::Text("Model: %s", mc.model->name.c_str());
+        ImGui::Text("Meshes: %zu", mc.model->meshes.size());
+        if (ImGui::CollapsingHeader("Materials")) {
+            for (int i = 0; i < (int)mc.model->materials.size(); i++) {
+                Material& mat = mc.model->materials[i];
+                ImGui::PushID(i);
+                if (ImGui::CollapsingHeader(mat.name.c_str())) {
+                    ImGui::ColorEdit4("Base Color", glm::value_ptr(mat.baseColor));
+                    ImGui::SliderFloat("Metallic", &mat.metallic, 0.f, 1.f);
+                    ImGui::SliderFloat("Roughness", &mat.roughness, 0.f, 1.f);
+                    ImGui::SliderFloat("AO", &mat.ao, 0.f, 1.f);
+                    ImGui::SliderFloat("Alpha", &mat.alpha, 0.f, 1.f);
+                    ImGui::Checkbox("Transparent", &mat.isTransparent);
+                    ImGui::Checkbox("Glass", &mat.isGlass);
+
+                    // Texture slots with file browser
+                    auto texButton = [&](const char* label, std::string& path, GLuint& tex, bool srgb) {
+                        ImGui::Text("%s: %s", label, path.empty() ? "(none)" : path.c_str());
+                        ImGui::SameLine();
+                        std::string btnId = std::string("Browse##") + label;
+                        if (ImGui::Button(btnId.c_str())) {
+                            nfdchar_t* outPath = nullptr;
+                            nfdfilteritem_t filters[] = { {"Images","png,jpg,jpeg,tga,bmp,hdr"} };
+                            if (NFD_OpenDialog(&outPath, filters, 1, nullptr) == NFD_OKAY) {
+                                path = outPath;
+                                tex = loadTexture(path, srgb);
+                                NFD_FreePath(outPath);
+                            }
+                        }
+                        };
+                    texButton("Albedo", mat.albedoPath, mat.albedoMap, true);
+                    texButton("Normal", mat.normalPath, mat.normalMap, false);
+                    texButton("MetalRough", mat.metalRoughPath, mat.metalRoughMap, false);
+                    texButton("AO", mat.aoPath, mat.aoMap, false);
+                }
+                ImGui::PopID();
+            }
+        }
+        ImGui::Separator();
+        if (ImGui::Button("Delete Entity")) {
+            g_RS.registry.destroy(g_RS.selectedEntity);
+            g_RS.selectedEntity = entt::entity{ entt::null };
+        }
+    }
+
+    if (g_RS.registry.all_of<PointLightComponent>(g_RS.selectedEntity)) {
+        auto& pl = g_RS.registry.get<PointLightComponent>(g_RS.selectedEntity);
+        ImGui::Separator();
+        ImGui::Text("Point Light");
+        ImGui::ColorEdit3("Color", glm::value_ptr(pl.color));
+        ImGui::SliderFloat("Radius", &pl.radius, 0.5f, 50.f);
+        ImGui::SliderFloat("Intensity", &pl.intensity, 0.f, 10.f);
+        if (ImGui::Button("Delete Light")) {
+            g_RS.registry.destroy(g_RS.selectedEntity);
+            g_RS.selectedEntity = entt::entity{ entt::null };
+        }
+    }
+
+    ImGui::End();
+}
+
+void uiImportPanel() {
+    ImGui::Begin("Asset Importer");
+
+    ImGui::TextDisabled("Supported formats:");
+    ImGui::BulletText(".obj / .mtl  ->  tinyobjloader (native MTL texture resolution)");
+    ImGui::BulletText(".gltf / .glb ->  tinygltf (embedded + external textures, PBR spec)");
+    ImGui::Separator();
+
+    if (ImGui::Button("Import Model...")) {
+        nfdchar_t* outPath = nullptr;
+        nfdfilteritem_t filters[] = {
+            {"All Supported", "obj,gltf,glb"},
+            {"OBJ",           "obj"},
+            {"glTF / GLB",    "gltf,glb"},
+        };
+        if (NFD_OpenDialog(&outPath, filters, 3, nullptr) == NFD_OKAY) {
+            std::string path = outPath;
+            NFD_FreePath(outPath);
+            auto model = loadModel(path);
+            if (model) {
+                g_RS.loadedModels.push_back(model);
+                auto e = g_RS.registry.create();
+                g_RS.registry.emplace<NameComponent>(e, NameComponent{ model->name });
+                g_RS.registry.emplace<TransformComponent>(e);
+                g_RS.registry.emplace<ModelComponent>(e, ModelComponent{ model });
+                g_RS.selectedEntity = e;
+                g_RS.vctGI.dirty = true;
+            }
+        }
+    }
+
+    ImGui::Separator();
+    ImGui::Text("Loaded Models: %zu", g_RS.loadedModels.size());
+    for (auto& m : g_RS.loadedModels) {
+        std::string ext = std::filesystem::path(m->path).extension().string();
+        for (char& c : ext) c = (char)tolower(c);
+        const char* tag = (ext == ".obj") ? "[OBJ]" : "[GLTF]";
+        ImGui::BulletText("%s %s  (%zu meshes, %zu mats)",
+            tag, m->name.c_str(), m->meshes.size(), m->materials.size());
+    }
+
+    ImGui::End();
+}
+
+void uiLighting() {
+    ImGui::Begin("Lighting & GI");
+    ImGui::Text("Sun");
+    ImGui::DragFloat3("Direction", glm::value_ptr(g_RS.sunDir), 0.01f, -1.f, 1.f);
+    if (glm::length(g_RS.sunDir) > 0.0001f) g_RS.sunDir = glm::normalize(g_RS.sunDir);
+    ImGui::ColorEdit3("Sun Color", glm::value_ptr(g_RS.sunColor));
+    ImGui::SliderFloat("Sun Intensity", &g_RS.sunIntensity, 0.f, 10.f);
+
+    ImGui::Separator();
+    ImGui::Text("VCT GI");
+    ImGui::Checkbox("Enable VCT GI", &g_RS.vctEnabled);
+    ImGui::SliderFloat("GI Strength", &g_RS.vctGIStrength, 0.f, 2.f);
+    ImGui::SliderInt("Rebuild Interval (frames)", &g_RS.vctRebuildInterval, 1, 60);
+    if (ImGui::Button("Force Rebuild")) g_RS.vctGI.dirty = true;
+
+    ImGui::Separator();
+    ImGui::Text("CSM Shadow Splits");
+    for (int i = 0; i < CSM_CASCADES; i++) {
+        std::string l = "Cascade " + std::to_string(i);
+        ImGui::SliderFloat(l.c_str(), &g_RS.shadowSys.splits[i], 0.f, 1.f);
+    }
+
+    ImGui::End();
+}
+
+void uiCamera() {
+    ImGui::Begin("Camera");
+    ImGui::DragFloat3("Position", glm::value_ptr(g_Camera.position), 0.1f);
+    ImGui::SliderFloat("Speed", &g_Camera.speed, 0.5f, 50.f);
+    ImGui::SliderFloat("FOV", &g_Camera.fov, 10.f, 120.f);
+    ImGui::SliderFloat("Near", &g_Camera.nearP, 0.01f, 1.f);
+    ImGui::SliderFloat("Far", &g_Camera.farP, 10.f, 1000.f);
+    ImGui::Text("[ESC] toggle mouse capture");
+    ImGui::Text("WASD/QE to move");
+    ImGui::End();
+}
+
+// ============================================================
+//  RENDER PASSES
+// ============================================================
+void passShadow(RendererState& rs) {
+    rs.shadowSys.computeLightSpaces(rs.sunDir, g_Camera, SCREEN_W, SCREEN_H);
+
+    rs.shShadow.use();
+    glViewport(0, 0, SHADOW_W, SHADOW_H);
+    glBindFramebuffer(GL_FRAMEBUFFER, rs.shadowSys.csmFBO);
+    glCullFace(GL_FRONT);
+
+    for (int c = 0; c < CSM_CASCADES; c++) {
+        glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, rs.shadowSys.csmTex, 0, c);
+        glClear(GL_DEPTH_BUFFER_BIT);
+        rs.shShadow.setMat4("uLightSpace", rs.shadowSys.lightSpaces[c]);
+        rs.registry.view<TransformComponent, ModelComponent>().each([&](auto entity, auto& tf, auto& mc) {
+            rs.shShadow.setMat4("uModel", tf.matrix());
+            for (auto& mesh : mc.model->meshes) {
+                glBindVertexArray(mesh.vao);
+                glDrawElements(GL_TRIANGLES, mesh.indexCount, GL_UNSIGNED_INT, nullptr);
+            }
+        });
+    }
+    glCullFace(GL_BACK);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+void passVoxelize(RendererState& rs) {
+    if (!rs.vctEnabled || !rs.vctGI.dirty) return;
+    rs.vctGI.dirty = false;
+    rs.vctGI.clear();
+
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_DEPTH_TEST);
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glViewport(0, 0, rs.vctGI.dim, rs.vctGI.dim);
+
+    rs.shVoxelize.use();
+    rs.shVoxelize.setFloat("uVoxelHalfSize", VOXEL_WORLD_SZ);
+    rs.shVoxelize.setInt("uVoxelDim", rs.vctGI.dim);
+    rs.shVoxelize.setVec3("uSunDir", rs.sunDir);
+    rs.shVoxelize.setVec3("uSunColor", rs.sunColor);
+    rs.shVoxelize.setInt("uAlbedoMap", 0);
+
+    glBindImageTexture(0, rs.vctGI.texAlbedo, 0, GL_TRUE, 0, GL_READ_WRITE, GL_RGBA8);
+    glBindImageTexture(1, rs.vctGI.texNormal, 0, GL_TRUE, 0, GL_READ_WRITE, GL_RGBA8);
+
+    glm::mat4 identity(1.0f);
+    rs.registry.view<TransformComponent, ModelComponent>().each([&](auto entity, auto& tf, auto& mc) {
+        rs.shVoxelize.setMat4("uModel", tf.matrix());
+        for (auto& mesh : mc.model->meshes) {
+            Material& mat = mc.model->materials[mesh.materialIndex];
+            glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, mat.albedoMap);
+            rs.shVoxelize.setVec4("uBaseColor", mat.baseColor);
+            glBindVertexArray(mesh.vao);
+            glDrawElements(GL_TRIANGLES, mesh.indexCount, GL_UNSIGNED_INT, nullptr);
+        }
+    });
+
+    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+    rs.vctGI.generateMips();
+
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glEnable(GL_DEPTH_TEST);
+    glEnable(GL_CULL_FACE);
+}
+
+void passGBuffer(RendererState& rs, float aspect) {
+    glBindFramebuffer(GL_FRAMEBUFFER, rs.gbuf.fbo);
+    glViewport(0, 0, SCREEN_W, SCREEN_H);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+
+    rs.shGBuffer.use();
+    rs.shGBuffer.setMat4("uView", g_Camera.view());
+    rs.shGBuffer.setMat4("uProj", g_Camera.proj(aspect));
+
+    rs.registry.view<TransformComponent, ModelComponent>().each([&](auto entity, auto& tf, auto& mc) {
+        drawModel(rs.shGBuffer, *mc.model, tf.matrix(), true, false);
+    });
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+void passLighting(RendererState& rs, float aspect) {
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, SCREEN_W, SCREEN_H);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDisable(GL_DEPTH_TEST);
+
+    rs.shLight.use();
+
+    // G-Buffer
+    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, rs.gbuf.albedo);
+    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, rs.gbuf.normalMetal);
+    glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, rs.gbuf.roughAO);
+    glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, rs.gbuf.depth);
+    rs.shLight.setInt("gAlbedo", 0);
+    rs.shLight.setInt("gNormalMetal", 1);
+    rs.shLight.setInt("gRoughAO", 2);
+    rs.shLight.setInt("gDepth", 3);
+
+    // VCT textures
+    glActiveTexture(GL_TEXTURE4); glBindTexture(GL_TEXTURE_3D, rs.vctGI.texAlbedo);
+    glActiveTexture(GL_TEXTURE5); glBindTexture(GL_TEXTURE_3D, rs.vctGI.texNormal);
+    rs.shLight.setInt("uVoxelAlbedo", 4);
+    rs.shLight.setInt("uVoxelNormal", 5);
+    rs.shLight.setFloat("uVoxelHalfSize", VOXEL_WORLD_SZ);
+    rs.shLight.setInt("uVoxelDim", rs.vctGI.dim);
+
+    // CSM
+    glActiveTexture(GL_TEXTURE6); glBindTexture(GL_TEXTURE_2D_ARRAY, rs.shadowSys.csmTex);
+    rs.shLight.setInt("uShadowMap", 6);
+    rs.shLight.setMat4v("uLightSpaceMatrix[0]", CSM_CASCADES, rs.shadowSys.lightSpaces);
+    rs.shLight.setFloatv("uCascadeSplits[0]", CSM_CASCADES, rs.shadowSys.splits);
+
+    // IBL
+    glActiveTexture(GL_TEXTURE7); glBindTexture(GL_TEXTURE_CUBE_MAP, rs.envMap);
+    glActiveTexture(GL_TEXTURE8); glBindTexture(GL_TEXTURE_CUBE_MAP, rs.irradianceMap);
+    glActiveTexture(GL_TEXTURE9); glBindTexture(GL_TEXTURE_2D, rs.brdfLUT);
+    rs.shLight.setInt("uEnvMap", 7);
+    rs.shLight.setInt("uIrradianceMap", 8);
+    rs.shLight.setInt("uBRDFLUT", 9);
+
+    // Camera
+    glm::mat4 proj = g_Camera.proj(aspect);
+    glm::mat4 view = g_Camera.view();
+    rs.shLight.setMat4("uInvProj", glm::inverse(proj));
+    rs.shLight.setMat4("uInvView", glm::inverse(view));
+    rs.shLight.setVec3("uCamPos", g_Camera.position);
+
+    // Sun
+    rs.shLight.setVec3("uSunDir", rs.sunDir);
+    rs.shLight.setVec3("uSunColor", rs.sunColor);
+    rs.shLight.setFloat("uSunIntensity", rs.sunIntensity);
+
+    // Point lights
+    int nlights = 0;
+    rs.registry.view<TransformComponent, PointLightComponent>().each([&](auto entity, auto& tf, auto& pl) {
+        if (nlights >= 16) return;
+        std::string base = "uPointLightPos[" + std::to_string(nlights) + "]";
+        rs.shLight.setVec3(base.c_str(), tf.position);
+        base = "uPointLightColor[" + std::to_string(nlights) + "]";
+        rs.shLight.setVec3(base.c_str(), pl.color * pl.intensity);
+        base = "uPointLightRadius[" + std::to_string(nlights) + "]";
+        rs.shLight.setFloat(base.c_str(), pl.radius);
+        nlights++;
+    });
+    rs.shLight.setInt("uNumPointLights", nlights);
+
+    drawFSQ(rs.fsqVAO);
+    glEnable(GL_DEPTH_TEST);
+}
+
+void passOIT(RendererState& rs, float aspect) {
+    // Blit depth from G-Buffer
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, rs.gbuf.fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, rs.oitBuf.fbo);
+    glBlitFramebuffer(0, 0, SCREEN_W, SCREEN_H, 0, 0, SCREEN_W, SCREEN_H, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, rs.oitBuf.fbo);
+    float zeros[4] = { 0,0,0,0 };
+    float ones = 1.f;
+    glClearBufferfv(GL_COLOR, 0, zeros);
+    glClearBufferfv(GL_COLOR, 1, &ones);
+
+    glDepthMask(GL_FALSE);
+    glEnable(GL_BLEND);
+    glBlendFunci(0, GL_ONE, GL_ONE);
+    glBlendFunci(1, GL_ZERO, GL_ONE_MINUS_SRC_COLOR);
+
+    // Draw transparent meshes using G-Buffer shader (simplified)
+    rs.shGBuffer.use();
+    rs.shGBuffer.setMat4("uView", g_Camera.view());
+    rs.shGBuffer.setMat4("uProj", g_Camera.proj(aspect));
+
+    rs.registry.view<TransformComponent, ModelComponent>().each([&](auto entity, auto& tf, auto& mc) {
+        drawModel(rs.shGBuffer, *mc.model, tf.matrix(), false, true);
+    });
+
+    glDisable(GL_BLEND);
+    glDepthMask(GL_TRUE);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+    // Composite OIT onto main framebuffer
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    rs.shOITComp.use();
+    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, rs.oitBuf.accumTex);
+    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, rs.oitBuf.revealTex);
+    rs.shOITComp.setInt("uAccum", 0);
+    rs.shOITComp.setInt("uReveal", 1);
+    drawFSQ(rs.fsqVAO);
+    glDisable(GL_BLEND);
+}
+
+// ============================================================
+//  MAIN
+// ============================================================
+int main() {
+    spdlog::set_level(spdlog::level::info);
+    spdlog::info("Initializing Deferred Renderer with VCT GI...");
+
+    // GLFW
+    glfwInit();
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 6);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+    g_Window = glfwCreateWindow(SCREEN_W, SCREEN_H, "Deferred VCT Renderer", nullptr, nullptr);
+    if (!g_Window) { spdlog::error("GLFW window failed"); return -1; }
+    glfwMakeContextCurrent(g_Window);
+    glfwSetCursorPosCallback(g_Window, mouseCallback);
+    glfwSetScrollCallback(g_Window, scrollCallback);
+    glfwSetKeyCallback(g_Window, keyCallback);
+    glfwSetFramebufferSizeCallback(g_Window, framebufferCallback);
+    glfwSetInputMode(g_Window, GLFW_CURSOR, g_CaptureMouse ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+    glfwSwapInterval(0); // uncapped fps
+
+    // GLAD
+    if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) {
+        spdlog::error("GLAD failed"); return -1;
+    }
+    spdlog::info("OpenGL {}", (const char*)glGetString(GL_VERSION));
+
+    glEnable(GL_DEPTH_TEST);
+    glEnable(GL_CULL_FACE);
+
+    // ImGui
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    (void)io;
+    // Enable docking if this ImGui build supports it (requires IMGUI_HAS_DOCK or docking branch)
+#ifdef IMGUI_HAS_DOCK
+    io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+#endif
+    ImGui::StyleColorsDark();
+    // Nicer dark theme
+    ImGuiStyle& style = ImGui::GetStyle();
+    style.WindowRounding = 6.f; style.FrameRounding = 4.f;
+    style.Colors[ImGuiCol_WindowBg] = ImVec4(0.08f, 0.08f, 0.1f, 0.95f);
+    style.Colors[ImGuiCol_Header] = ImVec4(0.2f, 0.3f, 0.5f, 0.8f);
+    style.Colors[ImGuiCol_Button] = ImVec4(0.15f, 0.35f, 0.6f, 1.f);
+    ImGui_ImplGlfw_InitForOpenGL(g_Window, true);
+    ImGui_ImplOpenGL3_Init("#version 460");
+
+    // NFD
+    NFD_Init();
+
+    // Default textures
+    g_WhiteTex = createWhiteTexture();
+    g_FlatNormTex = createFlatNormalTexture();
+
+    // Shaders
+    g_RS.shGBuffer.buildVF(SRC_GBUF_VERT, SRC_GBUF_FRAG);
+    g_RS.shLight.buildVF(SRC_LIGHT_VERT, SRC_LIGHT_FRAG);
+    g_RS.shVoxelize.buildVGF(SRC_VOXEL_VERT, SRC_VOXEL_GEOM, SRC_VOXEL_FRAG);
+    g_RS.shShadow.buildVF(SRC_SHADOW_VERT, SRC_SHADOW_FRAG);
+    // OIT composite (reuse light vert + special frag)
+    g_RS.shOITComp.buildVF(SRC_LIGHT_VERT, SRC_OIT_COMP_FRAG);
+
+    // Framebuffers
+    g_RS.gbuf.init(SCREEN_W, SCREEN_H);
+    g_RS.shadowSys.initCSM();
+    g_RS.vctGI.init();
+    g_RS.oitBuf.init(SCREEN_W, SCREEN_H);
+    g_RS.createDummyIBL();
+
+    // Fullscreen quad
+    initFSQ(g_RS.fsqVAO);
+
+    // Default scene: add a floor plane
+    {
+        std::vector<Vertex> verts = {
+            {{-10,0,-10},{0,1,0},{0,0},{1,0,0}},
+            {{ 10,0,-10},{0,1,0},{1,0},{1,0,0}},
+            {{ 10,0, 10},{0,1,0},{1,1},{1,0,0}},
+            {{-10,0, 10},{0,1,0},{0,1},{1,0,0}},
+        };
+        std::vector<uint32_t> idx = { 0,1,2,0,2,3 };
+        auto model = std::make_shared<Model>();
+        model->name = "Floor";
+        Material mat; mat.name = "FloorMat";
+        mat.baseColor = glm::vec4(0.8f, 0.8f, 0.8f, 1.f);
+        mat.roughness = 0.8f;
+        mat.albedoMap = g_WhiteTex; mat.normalMap = g_FlatNormTex;
+        mat.metalRoughMap = g_WhiteTex; mat.aoMap = g_WhiteTex; mat.emissiveMap = g_WhiteTex;
+        model->materials.push_back(mat);
+        model->meshes.push_back(uploadMesh(verts, idx, 0));
+        g_RS.loadedModels.push_back(model);
+        auto e = g_RS.registry.create();
+        g_RS.registry.emplace<NameComponent>(e, NameComponent{ "Floor" });
+        g_RS.registry.emplace<TransformComponent>(e);
+        g_RS.registry.emplace<ModelComponent>(e, ModelComponent{ model });
+    }
+
+    // Add a sample point light
+    {
+        auto e = g_RS.registry.create();
+        g_RS.registry.emplace<NameComponent>(e, NameComponent{ "OrangeLight" });
+        TransformComponent tf; tf.position = { 3,3,3 };
+        g_RS.registry.emplace<TransformComponent>(e, tf);
+        PointLightComponent pl; pl.color = { 1,0.5f,0.1f }; pl.radius = 20.f; pl.intensity = 5.f;
+        g_RS.registry.emplace<PointLightComponent>(e, pl);
+    }
+
+    float lastTime = 0.f;
+
+    spdlog::info("Renderer ready. Press ESC to toggle mouse capture, WASD/QE to move.");
+
+    while (!glfwWindowShouldClose(g_Window)) {
+        float now = (float)glfwGetTime();
+        float dt = now - lastTime; lastTime = now;
+        glfwPollEvents();
+
+        g_Camera.processKeyboard(g_Window, dt);
+
+        float aspect = (float)SCREEN_W / (float)SCREEN_H;
+
+        // VCT rebuild schedule
+        g_RS.frameCount++;
+        if (g_RS.frameCount % g_RS.vctRebuildInterval == 0)
+            g_RS.vctGI.dirty = true;
+
+        // --- Render passes ---
+        passShadow(g_RS);
+        passVoxelize(g_RS);
+        passGBuffer(g_RS, aspect);
+        glViewport(0, 0, SCREEN_W, SCREEN_H);
+        passLighting(g_RS, aspect);
+        passOIT(g_RS, aspect);
+
+        // --- ImGui ---
+        ImGui_ImplOpenGL3_NewFrame();
+        ImGui_ImplGlfw_NewFrame();
+        ImGui::NewFrame();
+
+        // Dockspace (only active when docking branch is used)
+#ifdef IMGUI_HAS_DOCK
+        {
+            ImGuiViewport* vp = ImGui::GetMainViewport();
+            ImGui::SetNextWindowPos(vp->WorkPos);
+            ImGui::SetNextWindowSize(vp->WorkSize);
+            ImGui::SetNextWindowViewport(vp->ID);
+            ImGuiWindowFlags dsFlags =
+                ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoTitleBar |
+                ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize |
+                ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBringToDisplayFront |
+                ImGuiWindowFlags_NoNavFocus | ImGuiWindowFlags_NoBackground;
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.f);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.f);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+            ImGui::Begin("##DockSpace", nullptr, dsFlags);
+            ImGui::PopStyleVar(3);
+            ImGuiID dsId = ImGui::GetID("MainDockSpace");
+            ImGui::DockSpace(dsId, ImVec2(0, 0), ImGuiDockNodeFlags_PassthruCentralNode);
+            ImGui::End();
+        }
+#endif
+
+        uiImportPanel();
+        uiSceneHierarchy();
+        uiProperties();
+        uiLighting();
+        uiCamera();
+
+        // Perf overlay
+        ImGui::SetNextWindowPos({ 10,10 });
+        ImGui::SetNextWindowBgAlpha(0.5f);
+        ImGui::Begin("##Perf", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoNav);
+        ImGui::Text("FPS: %.1f  (%.2f ms)", 1.f / dt, dt * 1000.f);
+        ImGui::Text("VCT: %s  GI Str: %.2f", g_RS.vctEnabled ? "ON" : "OFF", g_RS.vctGIStrength);
+        ImGui::Text("Mouse: %s [ESC toggle]", g_CaptureMouse ? "CAPTURED" : "FREE");
+        ImGui::End();
+
+        ImGui::Render();
+        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+
+        glfwSwapBuffers(g_Window);
+    }
+
+    // Cleanup
+    NFD_Quit();
+    ImGui_ImplOpenGL3_Shutdown();
+    ImGui_ImplGlfw_Shutdown();
+    ImGui::DestroyContext();
+    glfwDestroyWindow(g_Window);
+    glfwTerminate();
+    return 0;
+}
+   
+
+
+
+
+
+
+
+   /*
+ * ============================================================
+ *  Deferred Renderer  –  VCT GI + PCF/PCSS Shadows + ImGui
+ * ============================================================
+ *  Dependencies (install via vcpkg or your package manager):
+ *    glad, glfw3, glm, assimp, stb, spdlog, entt
+ *    imgui (with opengl3+glfw backends)  — NO nfd required
+ *    imgui (with opengl3 + glfw backends)
+ *
+ *  Build example (Linux/Mac):
+ *    g++ -std=c++17 deferred_renderer.cpp -o renderer \
+ *        -lglfw -lGL -lassimp -ldl -lpthread \
+ *        $(pkg-config --cflags --libs spdlog)          \
+ *        -I<imgui_dir> <imgui_dir>/imgui.cpp           \
+ *        <imgui_dir>/backends/imgui_impl_glfw.cpp      \
+ *        <imgui_dir>/backends/imgui_impl_opengl3.cpp
+ *
+ *  NOTE: glad loader source (glad.c) must also be compiled.
+ * ============================================================
+ */
+
+ // ---- Core ----
+#include <iostream>
+#include <string>
+#include <vector>
+#include <unordered_map>
+#include <functional>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <memory>
+#include <stdexcept>
+#include <cstring>
+#include <algorithm>
+
+// ---- OpenGL stack ----
+#include <glad/glad.h>
+#include <GLFW/glfw3.h>
+
+// ============================================================
+//  Cross-platform file-open dialog (no NFD dependency)
+//  Windows  → Win32 GetOpenFileNameA  (comdlg32)
+//  Linux    → zenity / kdialog via popen
+//  macOS    → osascript via popen
+// ============================================================
+#if defined(_WIN32) || defined(_WIN64)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  ifndef APIENTRY
+#    define APIENTRY
+#  endif
+#  include <windows.h>
+#  include <commdlg.h>
+#  pragma comment(lib, "comdlg32.lib")
+static std::string platformOpenDialog() {
+    char buf[MAX_PATH] = {};
+    OPENFILENAMEA ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = nullptr;
+    ofn.lpstrFilter = "3D Models\0*.obj;*.fbx;*.gltf;*.glb;*.dae;*.3ds\0All Files\0*.*\0";
+    ofn.lpstrFile = buf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    ofn.lpstrTitle = "Import 3D Model";
+    return GetOpenFileNameA(&ofn) ? std::string(buf) : std::string{};
+}
+#elif defined(__APPLE__)
+static std::string platformOpenDialog() {
+    const char* cmd =
+        "osascript -e 'POSIX path of (choose file with prompt \"Import 3D Model\""
+        " of type {\"obj\",\"fbx\",\"gltf\",\"glb\",\"dae\",\"3ds\"})' 2>/dev/null";
+    FILE* f = popen(cmd, "r");
+    if (!f) return {};
+    char buf[4096] = {};
+    fgets(buf, sizeof(buf), f);
+    pclose(f);
+    std::string s(buf);
+    if (!s.empty() && s.back() == '\n') s.pop_back();
+    return s;
+}
+#else  // Linux
+static std::string platformOpenDialog() {
+    // Try zenity first, fall back to kdialog
+    const char* cmd =
+        "zenity --file-selection --title='Import 3D Model'"
+        " --file-filter='3D Models | *.obj *.fbx *.gltf *.glb *.dae *.3ds'"
+        " 2>/dev/null"
+        " || kdialog --getopenfilename . '*.obj *.fbx *.gltf *.glb *.dae *.3ds'"
+        " 2>/dev/null";
+    FILE* f = popen(cmd, "r");
+    if (!f) return {};
+    char buf[4096] = {};
+    fgets(buf, sizeof(buf), f);
+    pclose(f);
+    std::string s(buf);
+    if (!s.empty() && s.back() == '\n') s.pop_back();
+    return s;
+}
+#endif
+// Stub init/quit so call-sites compile unchanged
+static void dialogInit() {}
+static void dialogQuit() {}
+
+// ---- Math ----
+#include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/type_ptr.hpp>
+
+// ---- Assets ----
+#include <assimp/Importer.hpp>
+#include <assimp/scene.h>
+#include <assimp/postprocess.h>
+
+#define STB_IMAGE_IMPLEMENTATION
+#include <stb_image.h>
+
+// ---- Utils ----
+#include <spdlog/spdlog.h>
+#include <entt/entt.hpp>
+
+// ---- ImGui ----
+#include <imgui.h>
+#include <imgui_impl_glfw.h>
+#include <imgui_impl_opengl3.h>
+
+// ============================================================
+//  Constants & Config
+// ============================================================
+static constexpr int   SCR_W = 1600;
+static constexpr int   SCR_H = 900;
+static constexpr int   SHADOW_RES = 2048;
+static constexpr int   VOXEL_DIM = 64;   // 64^3 voxel grid (reduced from 128 for performance)
+static constexpr float VOXEL_WORLD_SZ = 20.0f; // world-space half-size
+static constexpr int   CSM_CASCADES = 4;
+
+// ============================================================
+//  Shader utility
+// ============================================================
+static GLuint compileShader(GLenum type, const char* src) {
+    GLuint s = glCreateShader(type);
+    glShaderSource(s, 1, &src, nullptr);
+    glCompileShader(s);
+    GLint ok; glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[2048]; glGetShaderInfoLog(s, 2048, nullptr, log);
+        spdlog::error("Shader compile error: {}", log);
+    }
+    return s;
+}
+static GLuint linkProgram(const char* vs, const char* fs,
+    const char* gs = nullptr,
+    const char* cs = nullptr) {
+    GLuint prog = glCreateProgram();
+    if (cs) {
+        GLuint c = compileShader(GL_COMPUTE_SHADER, cs);
+        glAttachShader(prog, c); glDeleteShader(c);
+    }
+    else {
+        GLuint v = compileShader(GL_VERTEX_SHADER, vs);
+        GLuint f = compileShader(GL_FRAGMENT_SHADER, fs);
+        glAttachShader(prog, v); glAttachShader(prog, f);
+        glDeleteShader(v); glDeleteShader(f);
+        if (gs) {
+            GLuint g = compileShader(GL_GEOMETRY_SHADER, gs);
+            glAttachShader(prog, g); glDeleteShader(g);
+        }
+    }
+    glLinkProgram(prog);
+    GLint ok; glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[2048]; glGetProgramInfoLog(prog, 2048, nullptr, log);
+        spdlog::error("Program link error: {}", log);
+    }
+    return prog;
+}
+static void setUniform(GLuint p, const char* n, int    v) { glUniform1i(glGetUniformLocation(p, n), v); }
+static void setUniform(GLuint p, const char* n, float  v) { glUniform1f(glGetUniformLocation(p, n), v); }
+static void setUniform(GLuint p, const char* n, const glm::vec2& v) { glUniform2fv(glGetUniformLocation(p, n), 1, glm::value_ptr(v)); }
+static void setUniform(GLuint p, const char* n, const glm::vec3& v) { glUniform3fv(glGetUniformLocation(p, n), 1, glm::value_ptr(v)); }
+static void setUniform(GLuint p, const char* n, const glm::vec4& v) { glUniform4fv(glGetUniformLocation(p, n), 1, glm::value_ptr(v)); }
+static void setUniform(GLuint p, const char* n, const glm::mat4& v) { glUniformMatrix4fv(glGetUniformLocation(p, n), 1, GL_FALSE, glm::value_ptr(v)); }
+
+// ============================================================
+//  Texture utility
+// ============================================================
+static GLuint loadTexture(const std::string& path, bool sRGB = true) {
+    int w, h, c;
+    stbi_set_flip_vertically_on_load(true);
+    unsigned char* data = stbi_load(path.c_str(), &w, &h, &c, 0);
+    if (!data) { spdlog::warn("Failed to load texture: {}", path); return 0; }
+    GLenum ifmt = sRGB ? (c == 4 ? GL_SRGB_ALPHA : GL_SRGB) : (c == 4 ? GL_RGBA : GL_RGB);
+    GLenum fmt = c == 4 ? GL_RGBA : GL_RGB;
+    GLuint tex; glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, ifmt, w, h, 0, fmt, GL_UNSIGNED_BYTE, data);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    float aniso; glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY, &aniso);
+    glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY, aniso);
+    stbi_image_free(data);
+    return tex;
+}
+
+// ============================================================
+//  Mesh / Material
+// ============================================================
+struct Vertex {
+    glm::vec3 pos, normal, tangent;
+    glm::vec2 uv;
+};
+struct Material {
+    glm::vec3 albedo = glm::vec3(1.0f);
+    float     metallic = 0.0f;
+    float     roughness = 0.5f;
+    float     ao = 1.0f;
+    float     alpha = 1.0f;  // Transparency
+    bool      isGlass = false;  // Glass material flag
+    GLuint    albedoMap = 0;
+    GLuint    normalMap = 0;
+    GLuint    metallicMap = 0;
+    GLuint    roughnessMap = 0;
+    GLuint    aoMap = 0;
+    GLuint    emissiveMap = 0;
+    glm::vec3 emissive = glm::vec3(0.0f);
+};
+struct Mesh {
+    GLuint vao = 0, vbo = 0, ebo = 0;
+    GLsizei indexCount = 0;
+    Material mat;
+    glm::mat4 localTransform = glm::mat4(1.0f);
+};
+
+// ============================================================
+//  Components (EnTT)
+// ============================================================
+struct TransformComponent {
+    glm::vec3 position = glm::vec3(0);
+    glm::vec3 rotation = glm::vec3(0); // euler degrees
+    glm::vec3 scale = glm::vec3(1);
+    glm::mat4 matrix() const {
+        glm::mat4 m(1);
+        m = glm::translate(m, position);
+        m = glm::rotate(m, glm::radians(rotation.x), { 1,0,0 });
+        m = glm::rotate(m, glm::radians(rotation.y), { 0,1,0 });
+        m = glm::rotate(m, glm::radians(rotation.z), { 0,0,1 });
+        m = glm::scale(m, scale);
+        return m;
+    }
+};
+struct ModelComponent {
+    std::string path;
+    std::vector<Mesh> meshes;
+    std::string name = "Model";
+};
+struct PointLightComponent {
+    glm::vec3 color = glm::vec3(1);
+    float     intensity = 10.0f;
+    float     radius = 10.0f;
+};
+struct DirectionalLightComponent {
+    glm::vec3 color = glm::vec3(1, 0.95f, 0.85f);
+    float     intensity = 3.0f;
+    glm::vec3 direction = glm::normalize(glm::vec3(-0.5f, -1, -0.3f));
+};
+
+// ============================================================
+//  Forward declarations
+// ============================================================
+struct Renderer;
+static void processNode(aiNode* node, const aiScene* scene,
+    ModelComponent& model, const std::string& dir,
+    std::unordered_map<std::string, GLuint>& texCache);
+
+// ============================================================
+//  GBuffer
+// ============================================================
+struct GBuffer {
+    GLuint fbo = 0;
+    GLuint gPosition = 0, gNormal = 0, gAlbedoSpec = 0, gMRA = 0, gEmissive = 0;
+    GLuint depthRBO = 0;
+    void init(int w, int h) {
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        auto mkTex = [&](GLuint& t, GLenum ifmt, GLenum fmt, GLenum type, GLenum att) {
+            glGenTextures(1, &t);
+            glBindTexture(GL_TEXTURE_2D, t);
+            glTexImage2D(GL_TEXTURE_2D, 0, ifmt, w, h, 0, fmt, type, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, att, GL_TEXTURE_2D, t, 0);
+            };
+        mkTex(gPosition, GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, GL_COLOR_ATTACHMENT0);
+        mkTex(gNormal, GL_RGB16F, GL_RGB, GL_HALF_FLOAT, GL_COLOR_ATTACHMENT1);
+        mkTex(gAlbedoSpec, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_COLOR_ATTACHMENT2);
+        mkTex(gMRA, GL_RGB8, GL_RGB, GL_UNSIGNED_BYTE, GL_COLOR_ATTACHMENT3);
+        mkTex(gEmissive, GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, GL_COLOR_ATTACHMENT4);
+        GLuint atts[] = {
+            GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1,
+            GL_COLOR_ATTACHMENT2, GL_COLOR_ATTACHMENT3,
+            GL_COLOR_ATTACHMENT4
+        };
+        glDrawBuffers(5, atts);
+        glGenRenderbuffers(1, &depthRBO);
+        glBindRenderbuffer(GL_RENDERBUFFER, depthRBO);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, depthRBO);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+            spdlog::error("GBuffer FBO incomplete!");
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+};
+
+// ============================================================
+//  Shadow (CSM)
+// ============================================================
+struct ShadowSystem {
+    GLuint fbo = 0;
+    GLuint shadowArray = 0;
+    std::array<glm::mat4, CSM_CASCADES> lightSpaceMats;
+    std::array<float, CSM_CASCADES>     cascadeEnds = { 5,20,60,200 };
+    void init() {
+        glGenFramebuffers(1, &fbo);
+        glGenTextures(1, &shadowArray);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, shadowArray);
+        glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_DEPTH_COMPONENT32F,
+            SHADOW_RES, SHADOW_RES, CSM_CASCADES, 0,
+            GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+        float border[] = { 1,1,1,1 };
+        glTexParameterfv(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_BORDER_COLOR, border);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, shadowArray, 0);
+        glDrawBuffer(GL_NONE); glReadBuffer(GL_NONE);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+    void computeLightSpaceMats(const glm::vec3& lightDir,
+        const glm::mat4& view,
+        float fovY, float aspect,
+        float nearP) {
+        float ends[CSM_CASCADES] = { 5,20,60,200 };
+        for (int i = 0; i < CSM_CASCADES; i++) cascadeEnds[i] = ends[i];
+        float prev = nearP;
+        for (int i = 0; i < CSM_CASCADES; i++) {
+            float curFar = cascadeEnds[i];
+            glm::mat4 proj = glm::perspective(fovY, aspect, prev, curFar);
+            glm::mat4 invVP = glm::inverse(proj * view);
+            std::array<glm::vec3, 8> corners;
+            int idx = 0;
+            for (int x = 0; x < 2; x++) for (int y = 0; y < 2; y++) for (int z = 0; z < 2; z++) {
+                glm::vec4 pt = invVP * glm::vec4(x ? 1 : -1, y ? 1 : -1, z ? 1 : -1, 1);
+                corners[idx++] = glm::vec3(pt) / pt.w;
+            }
+            glm::vec3 center(0);
+            for (auto& c : corners) center += c;
+            center /= 8.0f;
+            glm::mat4 lv = glm::lookAt(center - lightDir, center, { 0,1,0 });
+            glm::vec3 mn(1e9), mx(-1e9);
+            for (auto& c : corners) {
+                glm::vec3 lc = glm::vec3(lv * glm::vec4(c, 1));
+                mn = glm::min(mn, lc); mx = glm::max(mx, lc);
+            }
+            float zMul = 10.0f;
+            if (mn.z < 0) mn.z *= zMul; else mn.z /= zMul;
+            if (mx.z < 0) mx.z /= zMul; else mx.z *= zMul;
+            glm::mat4 lp = glm::ortho(mn.x, mx.x, mn.y, mx.y, mn.z, mx.z);
+            lightSpaceMats[i] = lp * lv;
+            prev = curFar;
+        }
+    }
+};
+
+// ============================================================
+//  VCT (Voxel Cone Tracing) GI
+// ============================================================
+struct VCTSystem {
+    GLuint voxelAlbedo = 0, voxelNormal = 0, voxelRadiance = 0;
+    GLuint voxelFBO = 0;
+    GLuint voxelizeProg = 0, injectProg = 0, mipmapProg = 0, traceProg = 0;
+    int dim = VOXEL_DIM;
+    float worldSize = VOXEL_WORLD_SZ;
+
+    void init() {
+        auto mk3D = [&](GLuint& t) {
+            glGenTextures(1, &t);
+            glBindTexture(GL_TEXTURE_3D, t);
+            glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA16F, dim, dim, dim, 0, GL_RGBA, GL_HALF_FLOAT, nullptr);
+            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_BORDER);
+            glGenerateMipmap(GL_TEXTURE_3D);
+            };
+        mk3D(voxelAlbedo);
+        mk3D(voxelNormal);
+        mk3D(voxelRadiance);
+
+        // Framebuffer for voxelization (we render into 3D texture via image store)
+        glGenFramebuffers(1, &voxelFBO);
+
+        // --- Voxelization shader ---
+        const char* voxVS = R"(
+#version 460 core
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNormal;
+layout(location=2) in vec3 aTangent;
+layout(location=3) in vec2 aUV;
+out vec3 vPos;
+out vec3 vNormal;
+out vec2 vUV;
+uniform mat4 uModel;
+void main(){
+    vec4 wp = uModel * vec4(aPos,1);
+    vPos    = wp.xyz;
+    vNormal = normalize(mat3(transpose(inverse(uModel)))*aNormal);
+    vUV     = aUV;
+    gl_Position = wp;
+})";
+        const char* voxGS = R"(
+#version 460 core
+layout(triangles) in;
+layout(triangle_strip, max_vertices=3) out;
+in vec3 vPos[];
+in vec3 vNormal[];
+in vec2 vUV[];
+out vec3 gPos;
+out vec3 gNormal;
+out vec2 gUV;
+uniform float uVoxelSize;
+uniform float uWorldSize;
+void main(){
+    vec3 edge1 = vPos[1]-vPos[0];
+    vec3 edge2 = vPos[2]-vPos[0];
+    vec3 n = abs(cross(edge1,edge2));
+    for(int i=0;i<3;i++){
+        gPos    = vPos[i];
+        gNormal = vNormal[i];
+        gUV     = vUV[i];
+        // Project along dominant axis
+        vec3 p = (vPos[i] / uWorldSize)*0.5+0.5;
+        if(n.x>n.y && n.x>n.z)
+            gl_Position = vec4(p.y*2-1, p.z*2-1, p.x, 1);
+        else if(n.y>n.x && n.y>n.z)
+            gl_Position = vec4(p.x*2-1, p.z*2-1, p.y, 1);
+        else
+            gl_Position = vec4(p.x*2-1, p.y*2-1, p.z, 1);
+        EmitVertex();
+    }
+    EndPrimitive();
+})";
+        const char* voxFS = R"(
+#version 460 core
+in vec3 gPos;
+in vec3 gNormal;
+in vec2 gUV;
+layout(rgba16f, binding=0) uniform image3D uVoxelAlbedo;
+layout(rgba16f, binding=1) uniform image3D uVoxelNormal;
+uniform sampler2D uAlbedoMap;
+uniform vec3  uAlbedo;
+uniform int   uHasAlbedoMap;
+uniform float uWorldSize;
+uniform int   uDim;
+void main(){
+    vec3 color = uHasAlbedoMap>0 ? texture(uAlbedoMap,gUV).rgb : uAlbedo;
+    vec3 uvw   = (gPos/uWorldSize)*0.5+0.5;
+    if(any(lessThan(uvw,vec3(0)))||any(greaterThan(uvw,vec3(1)))) return;
+    ivec3 vcoord = ivec3(uvw*uDim);
+    imageStore(uVoxelAlbedo, vcoord, vec4(color,1));
+    imageStore(uVoxelNormal, vcoord, vec4(gNormal*0.5+0.5,1));
+})";
+        voxelizeProg = linkProgram(voxVS, voxFS, voxGS);
+
+        // --- Radiance injection (compute) ---
+        const char* injectCS = R"(
+#version 460 core
+layout(local_size_x=4,local_size_y=4,local_size_z=4) in;
+layout(rgba16f, binding=0) uniform image3D uVoxelAlbedo;
+layout(rgba16f, binding=1) uniform image3D uVoxelNormal;
+layout(rgba16f, binding=2) uniform image3D uVoxelRadiance;
+uniform vec3  uLightDir;
+uniform vec3  uLightColor;
+uniform float uLightIntensity;
+void main(){
+    ivec3 coord = ivec3(gl_GlobalInvocationID);
+    vec4 albedo = imageLoad(uVoxelAlbedo, coord);
+    if(albedo.a < 0.01) return;
+    vec4 nrm    = imageLoad(uVoxelNormal, coord);
+    vec3 N      = nrm.xyz*2-1;
+    float diff  = max(dot(N, -uLightDir),0);
+    vec3 radiance = albedo.rgb * uLightColor * uLightIntensity * diff;
+    imageStore(uVoxelRadiance, coord, vec4(radiance, albedo.a));
+})";
+        injectProg = linkProgram(nullptr, nullptr, nullptr, injectCS);
+
+        // --- Mipmap generation (compute) ---
+        const char* mipCS = R"(
+#version 460 core
+layout(local_size_x=8,local_size_y=8,local_size_z=8) in;
+layout(rgba16f) uniform image3D uSrc;
+layout(rgba16f) uniform image3D uDst;
+void main(){
+    ivec3 dstCoord = ivec3(gl_GlobalInvocationID);
+    ivec3 src = dstCoord*2;
+    vec4 s = vec4(0);
+    for(int x=0;x<2;x++) for(int y=0;y<2;y++) for(int z=0;z<2;z++)
+        s += imageLoad(uSrc, src+ivec3(x,y,z));
+    imageStore(uDst, dstCoord, s*0.125);
+})";
+        mipmapProg = linkProgram(nullptr, nullptr, nullptr, mipCS);
+
+        // --- Cone trace (fullscreen, used in deferred lighting pass) ---
+        // (traceProg is referenced in lighting shader directly via uniforms)
+    }
+
+    void voxelize(GLuint prog, const std::vector<entt::entity>& entities,
+        entt::registry& reg) {
+        // Clear voxel textures
+        glClearTexImage(voxelAlbedo, 0, GL_RGBA, GL_FLOAT, nullptr);
+        glClearTexImage(voxelNormal, 0, GL_RGBA, GL_FLOAT, nullptr);
+        glClearTexImage(voxelRadiance, 0, GL_RGBA, GL_FLOAT, nullptr);
+
+        glBindFramebuffer(GL_FRAMEBUFFER, voxelFBO);
+        glViewport(0, 0, dim, dim);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+
+        glUseProgram(voxelizeProg);
+        glBindImageTexture(0, voxelAlbedo, 0, GL_TRUE, 0, GL_READ_WRITE, GL_RGBA16F);
+        glBindImageTexture(1, voxelNormal, 0, GL_TRUE, 0, GL_READ_WRITE, GL_RGBA16F);
+        setUniform(voxelizeProg, "uVoxelSize", worldSize * 2.0f / dim);
+        setUniform(voxelizeProg, "uWorldSize", worldSize);
+        setUniform(voxelizeProg, "uDim", dim);
+
+        for (auto e : entities) {
+            if (!reg.all_of<ModelComponent, TransformComponent>(e)) continue;
+            auto& model = reg.get<ModelComponent>(e);
+            auto& tf = reg.get<TransformComponent>(e);
+            glm::mat4 M = tf.matrix();
+            for (auto& mesh : model.meshes) {
+                setUniform(voxelizeProg, "uModel", M * mesh.localTransform);
+                setUniform(voxelizeProg, "uAlbedo", mesh.mat.albedo);
+                setUniform(voxelizeProg, "uHasAlbedoMap", mesh.mat.albedoMap ? 1 : 0);
+                if (mesh.mat.albedoMap) {
+                    glActiveTexture(GL_TEXTURE0);
+                    glBindTexture(GL_TEXTURE_2D, mesh.mat.albedoMap);
+                    setUniform(voxelizeProg, "uAlbedoMap", 0);
+                }
+                glBindVertexArray(mesh.vao);
+                glDrawElements(GL_TRIANGLES, mesh.indexCount, GL_UNSIGNED_INT, nullptr);
+            }
+        }
+
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glEnable(GL_DEPTH_TEST);
+        glEnable(GL_CULL_FACE);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+    }
+
+    void injectRadiance(const glm::vec3& lightDir,
+        const glm::vec3& lightColor, float lightIntensity) {
+        glUseProgram(injectProg);
+        glBindImageTexture(0, voxelAlbedo, 0, GL_TRUE, 0, GL_READ_ONLY, GL_RGBA16F);
+        glBindImageTexture(1, voxelNormal, 0, GL_TRUE, 0, GL_READ_ONLY, GL_RGBA16F);
+        glBindImageTexture(2, voxelRadiance, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_RGBA16F);
+        setUniform(injectProg, "uLightDir", lightDir);
+        setUniform(injectProg, "uLightColor", lightColor);
+        setUniform(injectProg, "uLightIntensity", lightIntensity);
+        glDispatchCompute(dim / 4, dim / 4, dim / 4);
+        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+        // Generate mipmaps for cone-tracing
+        glBindTexture(GL_TEXTURE_3D, voxelRadiance);
+        glGenerateMipmap(GL_TEXTURE_3D);
+    }
+};
+
+// ============================================================
+//  Screen quad
+// ============================================================
+static GLuint g_quadVAO = 0, g_quadVBO = 0;
+static void renderQuad() {
+    if (!g_quadVAO) {
+        float verts[] = {
+            -1, 1, 0,1,  -1,-1, 0,0,  1, 1, 1,1,
+             1,-1, 1,0,   1, 1, 1,1,  -1,-1, 0,0
+        };
+        glGenVertexArrays(1, &g_quadVAO);
+        glGenBuffers(1, &g_quadVBO);
+        glBindVertexArray(g_quadVAO);
+        glBindBuffer(GL_ARRAY_BUFFER, g_quadVBO);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0); glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * 4, (void*)0);
+        glEnableVertexAttribArray(1); glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * 4, (void*)(2 * 4));
+    }
+    glBindVertexArray(g_quadVAO);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+}
+
+// ============================================================
+//  HDR / Bloom FBO
+// ============================================================
+struct PostFX {
+    GLuint hdrFBO = 0, hdrColor[2] = { 0,0 }, depthRBO = 0;
+    GLuint pingpongFBO[2] = { 0,0 }, pingpongColor[2] = { 0,0 };
+    GLuint hdrProg = 0, blurProg = 0, bloomExtractProg = 0;
+    void init(int w, int h) {
+        glGenFramebuffers(1, &hdrFBO);
+        glBindFramebuffer(GL_FRAMEBUFFER, hdrFBO);
+        for (int i = 0; i < 2; i++) {
+            glGenTextures(1, &hdrColor[i]);
+            glBindTexture(GL_TEXTURE_2D, hdrColor[i]);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_HALF_FLOAT, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, hdrColor[i], 0);
+        }
+        GLuint atts[] = { GL_COLOR_ATTACHMENT0,GL_COLOR_ATTACHMENT1 };
+        glDrawBuffers(2, atts);
+        glGenRenderbuffers(1, &depthRBO);
+        glBindRenderbuffer(GL_RENDERBUFFER, depthRBO);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT, w, h);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depthRBO);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+        glGenFramebuffers(2, pingpongFBO);
+        glGenTextures(2, pingpongColor);
+        for (int i = 0; i < 2; i++) {
+            glBindFramebuffer(GL_FRAMEBUFFER, pingpongFBO[i]);
+            glBindTexture(GL_TEXTURE_2D, pingpongColor[i]);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w / 2, h / 2, 0, GL_RGBA, GL_HALF_FLOAT, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, pingpongColor[i], 0);
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+        // Bloom extract
+        const char* bExtVS = R"(
+#version 460 core
+layout(location=0) in vec2 aPos;
+layout(location=1) in vec2 aUV;
+out vec2 vUV;
+void main(){ vUV=aUV; gl_Position=vec4(aPos,0,1); })";
+        const char* bExtFS = R"(
+#version 460 core
+in vec2 vUV;
+out vec4 FragColor;
+uniform sampler2D uHDR;
+uniform float uThreshold;
+void main(){
+    vec3 c = texture(uHDR,vUV).rgb;
+    float br = dot(c,vec3(0.2126,0.7152,0.0722));
+    FragColor = br > uThreshold ? vec4(c,1) : vec4(0,0,0,1);
+})";
+        bloomExtractProg = linkProgram(bExtVS, bExtFS);
+
+        // Gaussian blur
+        const char* blurVS = bExtVS;
+        const char* blurFS = R"(
+#version 460 core
+in vec2 vUV;
+out vec4 FragColor;
+uniform sampler2D uImage;
+uniform bool uHorizontal;
+const float w[5]=float[](0.227027,0.1945946,0.1216216,0.054054,0.016216);
+void main(){
+    vec2 texel = 1.0/vec2(textureSize(uImage,0));
+    vec3 res = texture(uImage,vUV).rgb*w[0];
+    for(int i=1;i<5;i++){
+        vec2 off = uHorizontal ? vec2(texel.x*i,0) : vec2(0,texel.y*i);
+        res += texture(uImage,vUV+off).rgb*w[i];
+        res += texture(uImage,vUV-off).rgb*w[i];
+    }
+    FragColor=vec4(res,1);
+})";
+        blurProg = linkProgram(blurVS, blurFS);
+
+        // Tonemap + combine bloom
+        const char* tonemapFS = R"(
+#version 460 core
+in vec2 vUV;
+out vec4 FragColor;
+uniform sampler2D uHDR;
+uniform sampler2D uBloom;
+uniform float uExposure;
+uniform float uGamma;
+void main(){
+    vec3 hdr   = texture(uHDR,vUV).rgb;
+    vec3 bloom = texture(uBloom,vUV).rgb;
+    hdr += bloom * 0.15;
+    // ACES filmic
+    vec3 x = hdr * uExposure;
+    float a=2.51,b=0.03,c=2.43,d=0.59,e=0.14;
+    vec3 mapped = clamp((x*(a*x+b))/(x*(c*x+d)+e),0,1);
+    mapped = pow(mapped, vec3(1.0/uGamma));
+    FragColor = vec4(mapped,1);
+})";
+        hdrProg = linkProgram(bExtVS, tonemapFS);
+    }
+    void renderBloom(int w, int h) {
+        // Extract bright regions
+        glBindFramebuffer(GL_FRAMEBUFFER, pingpongFBO[0]);
+        glViewport(0, 0, w / 2, h / 2);
+        glUseProgram(bloomExtractProg);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, hdrColor[0]);
+        setUniform(bloomExtractProg, "uHDR", 0);
+        setUniform(bloomExtractProg, "uThreshold", 1.0f);
+        renderQuad();
+        // Ping-pong blur (reduced from 10 to 6 passes)
+        bool horiz = true;
+        glUseProgram(blurProg);
+        for (int i = 0; i < 6; i++) {
+            glBindFramebuffer(GL_FRAMEBUFFER, pingpongFBO[!horiz]);
+            setUniform(blurProg, "uHorizontal", (int)horiz);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, pingpongColor[horiz ? 0 : 1]);
+            setUniform(blurProg, "uImage", 0);
+            renderQuad();
+            horiz = !horiz;
+        }
+    }
+};
+
+// ============================================================
+//  Camera
+// ============================================================
+struct Camera {
+    glm::vec3 pos = { 0,2,8 };
+    glm::vec3 front = { 0,0,-1 };
+    glm::vec3 up = { 0,1,0 };
+    float yaw = -90, pitch = 0, fov = 60, speed = 5, sensitivity = 0.1f;
+    bool  firstMouse = true;
+    double lastX = 0, lastY = 0;
+    glm::mat4 getView()  const { return glm::lookAt(pos, pos + front, up); }
+    glm::mat4 getProj(float asp) const {
+        return glm::perspective(glm::radians(fov), asp, 0.1f, 500.0f);
+    }
+    void processKeyboard(GLFWwindow* w, float dt) {
+        float v = speed * dt;
+        if (glfwGetKey(w, GLFW_KEY_W) == GLFW_PRESS) pos += front * v;
+        if (glfwGetKey(w, GLFW_KEY_S) == GLFW_PRESS) pos -= front * v;
+        if (glfwGetKey(w, GLFW_KEY_A) == GLFW_PRESS) pos -= glm::normalize(glm::cross(front, up)) * v;
+        if (glfwGetKey(w, GLFW_KEY_D) == GLFW_PRESS) pos += glm::normalize(glm::cross(front, up)) * v;
+        if (glfwGetKey(w, GLFW_KEY_Q) == GLFW_PRESS) pos += up * v;
+        if (glfwGetKey(w, GLFW_KEY_E) == GLFW_PRESS) pos -= up * v;
+    }
+    void processMouse(double x, double y) {
+        if (firstMouse) { lastX = x; lastY = y; firstMouse = false; }
+        float dx = (float)(x - lastX) * sensitivity;
+        float dy = (float)(lastY - y) * sensitivity;
+        lastX = x; lastY = y;
+        yaw += dx; pitch = glm::clamp(pitch + dy, -89.0f, 89.0f);
+        front = glm::normalize(glm::vec3(
+            cos(glm::radians(yaw)) * cos(glm::radians(pitch)),
+            sin(glm::radians(pitch)),
+            sin(glm::radians(yaw)) * cos(glm::radians(pitch))));
+    }
+};
+
+// ============================================================
+//  Asset loader (Assimp)
+// ============================================================
+static std::unordered_map<std::string, GLuint> g_texCache;
+
+static GLuint loadMatTex(aiMaterial* mat, aiTextureType type,
+    const std::string& dir, bool sRGB = true) {
+    if (mat->GetTextureCount(type) == 0) return 0;
+    aiString str;
+    mat->GetTexture(type, 0, &str);
+
+    // Normalize backslashes
+    std::string rawPath = str.C_Str();
+    std::replace(rawPath.begin(), rawPath.end(), '\\', '/');
+
+    // Build candidate paths: handle absolute paths, relative paths, and common subfolders
+    std::string fname = rawPath;
+    auto slash = rawPath.rfind('/');
+    if (slash != std::string::npos) fname = rawPath.substr(slash + 1);
+
+    // Build stem + try common image extensions if the file isn't found as-is
+    auto tryExtensions = [&](const std::string& base) -> std::string {
+        if (std::filesystem::exists(base)) return base;
+        // Strip existing extension and try common ones
+        std::filesystem::path bp(base);
+        std::string stem = (bp.parent_path() / bp.stem()).string();
+        for (auto& ext : { ".png",".jpg",".jpeg",".tga",".bmp",".dds",".PNG",".JPG",".TGA" }) {
+            std::string candidate = stem + ext;
+            if (std::filesystem::exists(candidate)) return candidate;
+        }
+        return {};
+        };
+
+    std::vector<std::string> bases = {
+        rawPath,                          // as-is
+        dir + "/" + rawPath,              // relative to model dir
+        dir + "/" + fname,               // just filename in model dir
+        dir + "/textures/" + fname,      // textures/ subfolder (lowercase)
+        dir + "/Textures/" + fname,      // Textures/ subfolder (uppercase)
+        dir + "/maps/" + fname,           // maps/ subfolder
+        dir + "/Maps/" + fname,
+    };
+
+    for (auto& base : bases) {
+        // Check cache first
+        auto it = g_texCache.find(base);
+        if (it != g_texCache.end()) return it->second;
+        // Try as-is then with extension swaps
+        std::string resolved = tryExtensions(base);
+        if (!resolved.empty()) {
+            auto it2 = g_texCache.find(resolved);
+            if (it2 != g_texCache.end()) return it2->second;
+            GLuint t = loadTexture(resolved, sRGB);
+            if (t) { g_texCache[base] = t; g_texCache[resolved] = t; return t; }
+        }
+    }
+
+    spdlog::warn("Texture not found: '{}' (tried {} base locations)", rawPath, bases.size());
+    g_texCache[rawPath] = 0;
+    return 0;
+}
+static Mesh processMesh(aiMesh* m, const aiScene* scene,
+    const std::string& dir) {
+    std::vector<Vertex>    verts;
+    std::vector<GLuint>    indices;
+    verts.reserve(m->mNumVertices);
+    for (unsigned i = 0; i < m->mNumVertices; i++) {
+        Vertex v;
+        v.pos = { m->mVertices[i].x,m->mVertices[i].y,m->mVertices[i].z };
+        v.normal = m->HasNormals() ?
+            glm::vec3(m->mNormals[i].x, m->mNormals[i].y, m->mNormals[i].z) :
+            glm::vec3(0, 1, 0);
+        v.tangent = m->HasTangentsAndBitangents() ?
+            glm::vec3(m->mTangents[i].x, m->mTangents[i].y, m->mTangents[i].z) :
+            glm::vec3(1, 0, 0);
+        v.uv = m->mTextureCoords[0] ?
+            glm::vec2(m->mTextureCoords[0][i].x, m->mTextureCoords[0][i].y) :
+            glm::vec2(0);
+        verts.push_back(v);
+    }
+    for (unsigned i = 0; i < m->mNumFaces; i++)
+        for (unsigned j = 0; j < m->mFaces[i].mNumIndices; j++)
+            indices.push_back(m->mFaces[i].mIndices[j]);
+
+    Mesh mesh;
+    mesh.indexCount = (GLsizei)indices.size();
+    glGenVertexArrays(1, &mesh.vao);
+    glGenBuffers(1, &mesh.vbo);
+    glGenBuffers(1, &mesh.ebo);
+    glBindVertexArray(mesh.vao);
+    glBindBuffer(GL_ARRAY_BUFFER, mesh.vbo);
+    glBufferData(GL_ARRAY_BUFFER, verts.size() * sizeof(Vertex), verts.data(), GL_STATIC_DRAW);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh.ebo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, indices.size() * sizeof(GLuint), indices.data(), GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0); glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, pos));
+    glEnableVertexAttribArray(1); glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, normal));
+    glEnableVertexAttribArray(2); glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, tangent));
+    glEnableVertexAttribArray(3); glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, uv));
+    glBindVertexArray(0);
+
+    if (m->mMaterialIndex >= 0) {
+        aiMaterial* mat = scene->mMaterials[m->mMaterialIndex];
+        aiColor3D c(1, 1, 1); mat->Get(AI_MATKEY_COLOR_DIFFUSE, c);
+        mesh.mat.albedo = { c.r,c.g,c.b };
+        float metallic = 0, roughness = 0.5f;
+        mat->Get(AI_MATKEY_METALLIC_FACTOR, metallic);
+        mat->Get(AI_MATKEY_ROUGHNESS_FACTOR, roughness);
+        mesh.mat.metallic = metallic;
+        mesh.mat.roughness = roughness;
+        mesh.mat.albedoMap = loadMatTex(mat, aiTextureType_DIFFUSE, dir, true);
+        // Also try BASE_COLOR for glTF/PBR workflows
+        if (!mesh.mat.albedoMap)
+            mesh.mat.albedoMap = loadMatTex(mat, aiTextureType_BASE_COLOR, dir, true);
+        mesh.mat.normalMap = loadMatTex(mat, aiTextureType_NORMALS, dir, false);
+        if (!mesh.mat.normalMap)
+            mesh.mat.normalMap = loadMatTex(mat, aiTextureType_HEIGHT, dir, false);
+        mesh.mat.metallicMap = loadMatTex(mat, aiTextureType_METALNESS, dir, false);
+        mesh.mat.roughnessMap = loadMatTex(mat, aiTextureType_DIFFUSE_ROUGHNESS, dir, false);
+        mesh.mat.aoMap = loadMatTex(mat, aiTextureType_AMBIENT_OCCLUSION, dir, false);
+        if (!mesh.mat.aoMap)
+            mesh.mat.aoMap = loadMatTex(mat, aiTextureType_LIGHTMAP, dir, false);
+        mesh.mat.emissiveMap = loadMatTex(mat, aiTextureType_EMISSIVE, dir, true);
+
+        // Detect transparency / glass
+        float opacity = 1.0f;
+        mat->Get(AI_MATKEY_OPACITY, opacity);
+        mesh.mat.alpha = opacity;
+        // Check for transparency texture
+        int shadingModel = 0;
+        mat->Get(AI_MATKEY_SHADING_MODEL, shadingModel);
+        // Detect glass: low opacity, or name contains glass/window/windshield
+        std::string matName = mat->GetName().C_Str();
+        std::string matNameLower = matName;
+        std::transform(matNameLower.begin(), matNameLower.end(), matNameLower.begin(), ::tolower);
+        bool nameIsGlass = matNameLower.find("glass") != std::string::npos ||
+            matNameLower.find("window") != std::string::npos ||
+            matNameLower.find("windshield") != std::string::npos ||
+            matNameLower.find("windscreen") != std::string::npos ||
+            matNameLower.find("transparent") != std::string::npos;
+        mesh.mat.isGlass = nameIsGlass || (opacity < 0.99f);
+        if (mesh.mat.isGlass) {
+            // Glass defaults: low roughness, not metallic, semi-transparent
+            if (mesh.mat.roughness > 0.1f && roughness == 0.5f) mesh.mat.roughness = 0.05f;
+            if (mesh.mat.alpha >= 0.99f) mesh.mat.alpha = 0.15f; // default glass alpha
+            spdlog::info("Glass material detected: '{}' (alpha={})", matName, mesh.mat.alpha);
+        }
+    }
+    return mesh;
+}
+static void processNode(aiNode* node, const aiScene* scene,
+    ModelComponent& model, const std::string& dir,
+    std::unordered_map<std::string, GLuint>&) {
+    for (unsigned i = 0; i < node->mNumMeshes; i++) {
+        Mesh mesh = processMesh(scene->mMeshes[node->mMeshes[i]], scene, dir);
+        aiMatrix4x4& t = node->mTransformation;
+        mesh.localTransform = glm::mat4(
+            t.a1, t.b1, t.c1, t.d1,
+            t.a2, t.b2, t.c2, t.d2,
+            t.a3, t.b3, t.c3, t.d3,
+            t.a4, t.b4, t.c4, t.d4);
+        model.meshes.push_back(std::move(mesh));
+    }
+    for (unsigned i = 0; i < node->mNumChildren; i++)
+        processNode(node->mChildren[i], scene, model, dir, g_texCache);
+}
+static bool loadModel(const std::string& path, ModelComponent& out) {
+    Assimp::Importer imp;
+    const aiScene* scene = imp.ReadFile(path,
+        aiProcess_Triangulate |
+        aiProcess_CalcTangentSpace | aiProcess_GenSmoothNormals |
+        aiProcess_JoinIdenticalVertices | aiProcess_OptimizeMeshes);
+    if (!scene || scene->mFlags & AI_SCENE_FLAGS_INCOMPLETE || !scene->mRootNode) {
+        spdlog::error("Assimp: {}", imp.GetErrorString());
+        return false;
+    }
+    std::string dir = std::filesystem::path(path).parent_path().string();
+    out.path = path;
+    out.name = std::filesystem::path(path).filename().string();
+    processNode(scene->mRootNode, scene, out, dir, g_texCache);
+    spdlog::info("Loaded model: {} ({} meshes)", path, out.meshes.size());
+    return true;
+}
+
+// ============================================================
+//  Shaders – Geometry Pass
+// ============================================================
+static const char* gVS = R"(
+#version 460 core
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNormal;
+layout(location=2) in vec3 aTangent;
+layout(location=3) in vec2 aUV;
+out vec3 vFragPos;
+out vec2 vUV;
+out mat3 vTBN;
+uniform mat4 uModel, uView, uProj;
+void main(){
+    vec4 wp = uModel * vec4(aPos,1);
+    vFragPos = wp.xyz;
+    vUV = aUV;
+    vec3 N = normalize(mat3(transpose(inverse(uModel)))*aNormal);
+    vec3 T = normalize(mat3(uModel)*aTangent);
+    T = normalize(T - dot(T,N)*N);
+    vec3 B = cross(N,T);
+    vTBN = mat3(T,B,N);
+    gl_Position = uProj*uView*wp;
+})";
+
+static const char* gFS = R"(
+#version 460 core
+in vec3 vFragPos;
+in vec2 vUV;
+in mat3 vTBN;
+layout(location=0) out vec3 gPosition;
+layout(location=1) out vec3 gNormal;
+layout(location=2) out vec4 gAlbedoSpec;
+layout(location=3) out vec3 gMRA;
+layout(location=4) out vec4 gEmissive;
+uniform sampler2D uAlbedoMap, uNormalMap, uMetallicMap, uRoughnessMap, uAOMap, uEmissiveMap;
+uniform int uHasAlbedo, uHasNormal, uHasMetallic, uHasRoughness, uHasAO, uHasEmissive;
+uniform vec3  uAlbedo;
+uniform vec3  uEmissive;
+uniform float uMetallic, uRoughness;
+void main(){
+    gPosition = vFragPos;
+    vec3 albedo = uHasAlbedo>0 ? pow(texture(uAlbedoMap,vUV).rgb, vec3(2.2)) : uAlbedo;
+    vec3 N = vTBN[2];
+    if(uHasNormal>0){
+        N = texture(uNormalMap,vUV).rgb*2-1;
+        N = normalize(vTBN*N);
+    }
+    gNormal = N;
+    gAlbedoSpec = vec4(albedo,1);
+    float metal   = uHasMetallic  >0 ? texture(uMetallicMap  ,vUV).r : uMetallic;
+    float rough   = uHasRoughness >0 ? texture(uRoughnessMap ,vUV).r : uRoughness;
+    float ao      = uHasAO        >0 ? texture(uAOMap        ,vUV).r : 1.0;
+    gMRA = vec3(metal,rough,ao);
+    vec3 emissive = uHasEmissive>0 ? texture(uEmissiveMap,vUV).rgb : uEmissive;
+    gEmissive = vec4(emissive,1);
+})";
+
+// ============================================================
+//  Shaders – Shadow (CSM, geom shader for layered rendering)
+// ============================================================
+static const char* shadowVS = R"(
+#version 460 core
+layout(location=0) in vec3 aPos;
+uniform mat4 uModel;
+void main(){ gl_Position = uModel * vec4(aPos,1); })";
+
+static const char* shadowGS = R"(
+#version 460 core
+layout(triangles) in;
+layout(triangle_strip, max_vertices=12) out;
+uniform mat4 uLightSpaceMats[4];
+void main(){
+    for(int face=0;face<4;face++){
+        gl_Layer = face;
+        for(int i=0;i<3;i++){
+            gl_Position = uLightSpaceMats[face]*gl_in[i].gl_Position;
+            EmitVertex();
+        }
+        EndPrimitive();
+    }
+})";
+
+static const char* shadowFS = R"(
+#version 460 core
+void main(){})";
+
+// ============================================================
+//  Shaders – Lighting (Deferred, PBR + VCT GI + CSM Shadows)
+// ============================================================
+static const char* lightVS = R"(
+#version 460 core
+layout(location=0) in vec2 aPos;
+layout(location=1) in vec2 aUV;
+out vec2 vUV;
+void main(){ vUV=aUV; gl_Position=vec4(aPos,0,1); })";
+
+static const char* lightFS = R"(
+#version 460 core
+in vec2 vUV;
+layout(location=0) out vec4 FragColor;
+layout(location=1) out vec4 BrightColor;
+
+uniform sampler2D   gPosition;
+uniform sampler2D   gNormal;
+uniform sampler2D   gAlbedoSpec;
+uniform sampler2D   gMRA;
+uniform sampler2D   gEmissive;
+uniform sampler2DArrayShadow uShadowMap;
+uniform sampler3D   uVoxelRadiance;
+
+// Lights
+struct PointLight { vec3 pos; vec3 color; float intensity; float radius; };
+uniform PointLight  uPointLights[16];
+uniform int         uNumPointLights;
+uniform vec3        uDirLightDir;
+uniform vec3        uDirLightColor;
+uniform float       uDirLightIntensity;
+uniform vec3        uCamPos;
+uniform mat4        uLightSpaceMats[4];
+uniform float       uCascadeEnds[4];
+uniform mat4        uView;
+
+// VCT
+uniform float uVoxelWorldSize;
+uniform int   uVoxelDim;
+uniform float uVCTIndirectStrength;
+uniform float uVCTSpecularStrength;
+uniform bool  uEnableVCT;
+
+const float PI = 3.14159265;
+
+// ===========================================================
+// DEW BRDF v2 - 
+// ===========================================================
+// Built on Dew BRDF v1, adding ideas from online sources
+//   1. All v1 improvements kept (alpha^2, height-corr Smith,
+//      Schlick F90, Kulla-Conty energy compensation)
+//   2. Explicit Diffuse Fresnel  - independent
+//      artist control over grazing diffuse brightness/tint
+//   3. Explicit Retroreflection  - tunable retro-
+//      reflective lobe at front-lit grazing to match MERL data
+//   4. Smooth Terminator  - softens the harsh
+//      Lambert NdL=0 boundary on curved surfaces
+//   5. Dual Specular GGX  - blend two GGX lobes at
+//      different roughness; critical for cloth, layered paint
+//   6. Specular Fresnel Falloff  - expose Schlick
+//      power instead of hardcoding 5.0 for Fresnel shape ctrl
+// ===========================================================
+
+// --- Uniforms for Dew BRDF artist parameters ---
+// (added to lighting pass — all have sane PBR defaults)
+uniform float uDewDiffFresnel;       // [0,4]    default 1.0  - grazing diffuse brightness
+uniform float uDewDiffFresnelFalloff;// [0,1]    default 0.75 - speed of fresnel ramp
+uniform float uDewRetro;             // [0,4]    default 1.0  - retroreflection strength
+uniform float uDewRetroFalloff;      // [0,1]    default 0.75 - retroreflection falloff
+uniform float uDewSmoothTerminator;  // [-1,1]   default 0.0  - terminator softness
+uniform float uDewTerminatorLen;     // [0,1]    default 0.5  - terminator blend length
+uniform float uDewSpecFresnelExp;    // [0,1]    default 0.5  - Schlick exponent ctrl (0.5=pow5)
+uniform float uDewDualSpecRoughScale;// [1,16]   default 2.0  - 2nd lobe roughness multiplier
+uniform float uDewDualSpecOpacity;   // [0,1]    default 0.0  - blend weight for 2nd lobe
+
+// PI already defined above — do not redefine
+
+// ----------------------------------------------------------
+// Callisto h() helper: (1-cos)^(5n) * cos^(5m)
+// Used to parameterise both Fresnel and retroreflection ramps
+// ----------------------------------------------------------
+float dew_h(float cosTheta, float n, float cosPhiFactor, float m) {
+    float base1 = max(1.0 - cosTheta, 0.0);
+    float base2 = max(cosPhiFactor,   0.0);
+    return pow(base1, 5.0 * n) * pow(base2, 5.0 * m);
+}
+
+// Callisto-style r(x) remap: turns [0,1] range into [-1,+1] exponent modifier
+float dew_r(float x) { return 2.0 * (1.0 - x); }
+
+// ----------------------------------------------------------
+// GGX NDF with alpha^2 perceptual remapping
+// ----------------------------------------------------------
+float D_GGX_Dew(float NdH, float alpha2) {
+    float d = (NdH * NdH) * (alpha2 - 1.0) + 1.0;
+    return alpha2 / (PI * d * d);
+}
+
+// ----------------------------------------------------------
+// Height-Correlated Smith G2 (Hammon 2017 fast approx)
+// Returns Vis = G / (4*NdV*NdL) directly
+// ----------------------------------------------------------
+float V_SmithGGXCorrelated_Dew(float NdV, float NdL, float alpha2) {
+    float GGXV = NdL * sqrt(NdV * NdV * (1.0 - alpha2) + alpha2);
+    float GGXL = NdV * sqrt(NdL * NdL * (1.0 - alpha2) + alpha2);
+    return 0.5 / max(GGXV + GGXL, 1e-5);
+}
+
+// ----------------------------------------------------------
+// Schlick Fresnel with tunable exponent (Callisto Specular Fresnel Falloff)
+// specFresnelExp in [0,1]: 0.5 => classic pow5; 0=no fresnel, 1=slower rise
+// ----------------------------------------------------------
+vec3 F_Schlick_Dew(float VdH, vec3 F0, float F90, float fresnelExp) {
+    float remapped = dew_r(fresnelExp);   // [0,1] -> [2,-0] power mod
+    float power    = 5.0 * remapped;      // 0.5 -> pow5 (standard)
+    power = max(power, 0.1);
+    return F0 + (F90 - F0) * pow(clamp(1.0 - VdH, 0.0, 1.0), power);
+}
+
+// ----------------------------------------------------------
+// Kulla-Conty energy compensation (analytical fit, no LUT)
+// Restores energy lost in single-scattering GGX at high roughness
+// ----------------------------------------------------------
+float E_GGX_Fit(float NdV, float alpha) {
+    float sqrtA = sqrt(alpha);
+    float a = 1.0 - 0.28 * sqrtA * exp(-2.3 * sqrtA);
+    float b = 0.45 * sqrtA * (1.0 - sqrtA);
+    return clamp(a - b * (1.0 - NdV), 0.0, 1.0);
+}
+vec3 DewEnergyCompensation(float NdV, float NdL, vec3 F0, float alpha) {
+    float Eo   = E_GGX_Fit(NdV, alpha);
+    float Ei   = E_GGX_Fit(NdL, alpha);
+    float Eavg = 0.5 * (Eo + Ei);
+    float fms  = (1.0 - Eo) * (1.0 - Ei) / max(PI * (1.0 - Eavg), 1e-5);
+    vec3  Favg = F0 + (1.0 - F0) / 21.0;
+    vec3  Fms  = Favg * Favg * Eavg / max(1.0 - Favg * (1.0 - Eavg), vec3(1e-5));
+    return fms * Fms;
+}
+
+// ----------------------------------------------------------
+// Callisto Diffuse Fresnel
+// Adds/subtracts brightness at grazing angles independently from specular Fresnel
+// alpha_f = h(thetaD, r(nf), thetaH, r(mf))
+// diffFresnel: strength multiplier (1=default/off)
+// falloff: controls speed of the ramp
+// thetaD = half-angle between L and V (diff direction angle)
+// thetaH = angle between N and H
+// ----------------------------------------------------------
+float DewDiffuseFresnel(float NdL, float NdV, float VdH, float NdH,
+                        float diffFresnel, float falloff) {
+    float cosThetaD = clamp(VdH, 0.0, 1.0);          // ~ diff half angle
+    float cosThetaH = clamp(NdH, 0.0, 1.0);
+    float n = falloff;
+    float m = falloff;
+    float alpha_f = dew_h(cosThetaD, dew_r(n), cosThetaH, dew_r(m));
+    // lerp(1, diffFresnel, alpha_f) — default 1 means Lambert baseline unchanged
+    return mix(1.0, diffFresnel, alpha_f);
+}
+
+// ----------------------------------------------------------
+// Callisto Retroreflection
+// Brightens the region where L and V are close (front-lit edges)
+// alpha_r = h(thetaH, r(nr), thetaD, r(mr))
+// ----------------------------------------------------------
+float DewRetroReflection(float NdL, float NdV, float VdH, float NdH,
+                         float retro, float falloff) {
+    float cosThetaH = clamp(NdH, 0.0, 1.0);
+    float cosThetaD = clamp(VdH, 0.0, 1.0);
+    float n = falloff;
+    float m = falloff;
+    float alpha_r = dew_h(cosThetaH, dew_r(n), cosThetaD, dew_r(m));
+    return mix(1.0, retro, alpha_r);
+}
+
+// ----------------------------------------------------------
+// Callisto Smooth Terminator
+// Softens the harsh NdL=0 boundary
+// alpha_s = 1-(1-thetaD)^3 * (1-(1-thetaH)^3)
+// c2(thetaI) = lerp(1, smoothstep(0, alpha_s, p), saturate(cosTheta * o))
+// ----------------------------------------------------------
+float DewSmoothTerminator(float NdL, float NdV, float VdH, float NdH,
+                           float strength, float length_param) {
+    float cosThetaD = clamp(VdH, 0.0, 1.0);
+    float cosThetaH = clamp(NdH, 0.0, 1.0);
+    float alpha_s   = 1.0 - pow(1.0 - cosThetaD, 3.0) * (1.0 - pow(1.0 - cosThetaH, 3.0));
+    float blended   = smoothstep(0.0, alpha_s, length_param);
+    float c2        = mix(1.0, blended, clamp(NdL * strength, 0.0, 1.0));
+    return c2;
+}
+
+// ----------------------------------------------------------
+// Fresnel for IBL ambient (roughness-aware Schlick)
+// ----------------------------------------------------------
+vec3 fresnelSchlickRoughness(float cosT, vec3 F0, float r) {
+    return F0 + (max(vec3(1.0 - r), F0) - F0) * pow(clamp(1.0 - cosT, 0.0, 1.0), 5.0);
+}
+
+// ----------------------------------------------------------
+// Main DEW BRDF v2 evaluation
+// ----------------------------------------------------------
+vec3 calcPBR(vec3 N, vec3 V, vec3 L, vec3 lColor,
+             vec3 albedo, float metallic, float roughness) {
+
+    vec3  H    = normalize(V + L);
+    float NdL  = max(dot(N, L), 0.0);
+    float NdV  = max(dot(N, V), 0.0);
+    float NdH  = max(dot(N, H), 0.0);
+    float VdH  = max(dot(V, H), 0.0);
+
+    // Perceptual roughness remapping
+    float alpha  = roughness * roughness;
+    float alpha2 = alpha * alpha;
+
+    // F0 and F90
+    vec3  F0   = mix(vec3(0.04), albedo, metallic);
+    float F90  = clamp(50.0 * dot(F0, vec3(0.33)), 0.0, 1.0);
+
+    // ----- PRIMARY SPECULAR LOBE -----
+    float D1   = D_GGX_Dew(NdH, alpha2);
+    float Vis1 = V_SmithGGXCorrelated_Dew(NdV, NdL, alpha2);
+    vec3  F1   = F_Schlick_Dew(VdH, F0, F90, uDewSpecFresnelExp);
+    vec3  spec = D1 * Vis1 * F1;
+
+    // ----- DUAL SPECULAR (Callisto) -----
+    // Blend in a wider GGX lobe at uDewDualSpecRoughScale * roughness
+    if (uDewDualSpecOpacity > 0.001) {
+        float rough2  = clamp(roughness * uDewDualSpecRoughScale, 0.0, 1.0);
+        float alpha2b = pow(rough2, 4.0);
+        float D2   = D_GGX_Dew(NdH, alpha2b);
+        float Vis2 = V_SmithGGXCorrelated_Dew(NdV, NdL, alpha2b);
+        vec3  F2   = F_Schlick_Dew(VdH, F0, F90, uDewSpecFresnelExp);
+        vec3  spec2 = D2 * Vis2 * F2;
+        spec = mix(spec, spec2, uDewDualSpecOpacity);
+    }
+
+    // ----- KULLA-CONTY ENERGY COMPENSATION -----
+    vec3 msComp = DewEnergyCompensation(NdV, NdL, F0, alpha);
+    spec += msComp;
+
+    // ----- DIFFUSE (Lambert baseline + Callisto modifiers) -----
+    // c1 = diffFresnel(thetaD, thetaH) * retroReflection(thetaD, thetaH)
+    float c1_fresnel = DewDiffuseFresnel(NdL, NdV, VdH, NdH,
+                                          uDewDiffFresnel, uDewDiffFresnelFalloff);
+    float c1_retro   = DewRetroReflection(NdL, NdV, VdH, NdH,
+                                           uDewRetro, uDewRetroFalloff);
+    float c1 = c1_fresnel * c1_retro;
+
+    // c2 = smooth terminator applied to NdL
+    float c2 = DewSmoothTerminator(NdL, NdV, VdH, NdH,
+                                    uDewSmoothTerminator, uDewTerminatorLen);
+
+    vec3  kD   = (1.0 - F1) * (1.0 - metallic);
+    vec3  diff = kD * (albedo / PI) * c1;
+
+    return (diff + spec) * lColor * (NdL * c2);
+}
+
+// ---- CSM Shadow (PCF - optimized) ----
+float pcfShadow(vec3 projCoords, float layer, float bias){
+    float shadow=0;
+    vec2 texelSize=vec2(1.0/2048.0);
+    float r=1.0; // Reduced from 1.5 for performance
+    int samples=0;
+    for(float x=-r;x<=r;x+=1.0) for(float y=-r;y<=r;y+=1.0){
+        float d=texture(uShadowMap,vec4(projCoords.xy+vec2(x,y)*texelSize,layer,projCoords.z-bias));
+        shadow+=d; samples++;
+    }
+    return shadow/samples;
+}
+float getShadow(vec3 fragPos, vec3 N){
+    vec4 fragViewPos = uView * vec4(fragPos,1);
+    float depth = abs(fragViewPos.z);
+    int layer = 3;
+    for(int i=0;i<4;i++) if(depth<uCascadeEnds[i]){ layer=i; break; }
+    vec4 lsPos = uLightSpaceMats[layer]*vec4(fragPos,1);
+    vec3 projCoords = lsPos.xyz/lsPos.w*0.5+0.5;
+    float bias = max(0.005*(1-dot(N,-uDirLightDir)),0.0005);
+    return pcfShadow(projCoords, float(layer), bias);
+}
+
+// ---- VCT cone trace ----
+vec4 coneTrace(vec3 origin, vec3 dir, float aperture, float maxDist){
+    vec4 acc = vec4(0);
+    float dist = 0.1;
+    while(dist < maxDist && acc.a < 0.95){
+        float diam = max(dist*aperture, 1.0/uVoxelDim);
+        float lod  = log2(diam*uVoxelDim);
+        vec3  uvw  = (origin + dir*dist)/(uVoxelWorldSize*2) + 0.5;
+        if(any(lessThan(uvw,vec3(0)))||any(greaterThan(uvw,vec3(1)))) break;
+        vec4  samp = textureLod(uVoxelRadiance, uvw, lod);
+        acc += (1-acc.a)*samp;
+        dist += diam;
+    }
+    return acc;
+}
+vec3 vctDiffuse(vec3 pos, vec3 N){
+    vec3 T=normalize(cross(N,vec3(0,1,0)+vec3(0.001)));
+    vec3 B=cross(N,T);
+    const float aperture=0.57735;
+    vec4 gi=vec4(0);
+    // 5-cone hemisphere sampling
+    gi+=coneTrace(pos+N*0.02, N, aperture, 3.0);
+    gi+=0.707*coneTrace(pos+N*0.02, normalize(N+T),   aperture, 3.0);
+    gi+=0.707*coneTrace(pos+N*0.02, normalize(N-T),   aperture, 3.0);
+    gi+=0.707*coneTrace(pos+N*0.02, normalize(N+B),   aperture, 3.0);
+    gi+=0.707*coneTrace(pos+N*0.02, normalize(N-B),   aperture, 3.0);
+    return gi.rgb*(1.0/(1+4*0.707));
+}
+vec3 vctSpecular(vec3 pos, vec3 R, float roughness){
+    float aperture = tan(roughness*PI*0.5)*0.5;
+    vec4 gi = coneTrace(pos+R*0.05, R, aperture, 5.0);
+    return gi.rgb;
+}
+
+void main(){
+    vec3  fragPos  = texture(gPosition,vUV).rgb;
+    vec3  N        = normalize(texture(gNormal,vUV).rgb);
+    vec4  albedoA  = texture(gAlbedoSpec,vUV);
+    vec3  albedo   = albedoA.rgb;
+    vec3  mra      = texture(gMRA,vUV).rgb;
+    float metallic = mra.r, roughness= mra.g, ao = mra.b;
+    vec3  emissive = texture(gEmissive,vUV).rgb;
+    vec3  V        = normalize(uCamPos - fragPos);
+
+    // Directional light
+    vec3 L = normalize(-uDirLightDir);
+    float shadow = getShadow(fragPos, N);
+    vec3 Lo = calcPBR(N,V,L, uDirLightColor*uDirLightIntensity, albedo, metallic, roughness) * shadow;
+
+    // Point lights
+    for(int i=0;i<uNumPointLights;i++){
+        vec3 lv = uPointLights[i].pos - fragPos;
+        float dist = length(lv);
+        if(dist > uPointLights[i].radius) continue;
+        vec3  Lp  = lv/dist;
+        float att = 1.0/(dist*dist+0.001);
+        float win = pow(max(1-pow(dist/uPointLights[i].radius,4),0),2);
+        Lo += calcPBR(N,V,Lp,
+            uPointLights[i].color*uPointLights[i].intensity,
+            albedo,metallic,roughness)*att*win;
+    }
+
+    // VCT GI
+    vec3 ambient = vec3(0.03)*albedo*ao;
+    if(uEnableVCT){
+        vec3 R = reflect(-V,N);
+        vec3 giDiff = vctDiffuse(fragPos,N) * uVCTIndirectStrength;
+        vec3 giSpec = vctSpecular(fragPos, R, roughness) * uVCTSpecularStrength;
+        vec3 F0 = mix(vec3(0.04), albedo, metallic);
+        vec3 kS = fresnelSchlickRoughness(max(dot(N,V),0), F0, roughness);
+        vec3 kD = (1-kS)*(1-metallic);
+        ambient = (kD*giDiff*albedo + giSpec)*ao;
+    }
+
+    vec3 color = Lo + ambient + emissive;
+    FragColor  = vec4(color,1);
+    float br   = dot(color, vec3(0.2126,0.7152,0.0722));
+    BrightColor = br > 1.0 ? vec4(color,1) : vec4(0,0,0,1);
+})";
+
+// ============================================================
+//  Shaders – Glass / Transparent forward pass
+// ============================================================
+static const char* glassVS = R"(
+#version 460 core
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNormal;
+layout(location=2) in vec3 aTangent;
+layout(location=3) in vec2 aUV;
+out vec3 vFragPos;
+out vec3 vNormal;
+out vec2 vUV;
+uniform mat4 uModel, uView, uProj;
+void main(){
+    vec4 wp = uModel * vec4(aPos,1);
+    vFragPos = wp.xyz;
+    vNormal  = normalize(mat3(transpose(inverse(uModel)))*aNormal);
+    vUV      = aUV;
+    gl_Position = uProj*uView*wp;
+})";
+
+static const char* glassFS = R"(
+#version 460 core
+in vec3 vFragPos;
+in vec3 vNormal;
+in vec2 vUV;
+out vec4 FragColor;
+
+uniform vec3  uAlbedo;
+uniform float uAlpha;
+uniform float uRoughness;
+uniform vec3  uCamPos;
+uniform vec3  uDirLightDir;
+uniform vec3  uDirLightColor;
+uniform float uDirLightIntensity;
+uniform int   uNumPointLights;
+struct PointLight { vec3 pos; vec3 color; float intensity; float radius; };
+uniform PointLight uPointLights[16];
+uniform sampler2D uSceneColor;
+uniform sampler2D uAlbedoMap;
+uniform int   uHasAlbedo;
+uniform vec2  uScreenSize;
+
+const float PI = 3.14159265;
+
+void main(){
+    vec3 N   = normalize(vNormal);
+    // Use face normal direction - if backface, flip N so lighting is correct either way
+    if (!gl_FrontFacing) N = -N;
+    vec3 V   = normalize(uCamPos - vFragPos);
+    float NdV = max(dot(N, V), 0.0);
+
+    // Glass tint
+    vec3 tint = uHasAlbedo > 0 ? texture(uAlbedoMap, vUV).rgb : uAlbedo;
+    float tintGray = dot(tint, vec3(0.333));
+    if (tintGray > 0.88) tint = vec3(0.80, 0.88, 0.95); // default subtle blue-grey
+
+    // Fresnel: glass goes from ~15% opacity at head-on to ~80% at grazing
+    float F0 = 0.04;
+    float fresnel = F0 + (1.0 - F0) * pow(1.0 - NdV, 5.0);
+    // Base opacity (head-on translucency) + fresnel boost at edges
+    float baseOpacity = clamp(uAlpha, 0.10, 0.45);
+    float finalAlpha  = clamp(baseOpacity + fresnel * 0.55, 0.08, 0.92);
+
+    // Screen-space refraction: slightly distort what's behind
+    vec2 screenUV = gl_FragCoord.xy / uScreenSize;
+    float distortStr = (1.0 - NdV) * 0.012 * (1.0 - uRoughness);
+    vec2 refractUV = screenUV + N.xy * distortStr;
+    vec3 sceneColor = texture(uSceneColor, clamp(refractUV, vec2(0.001), vec2(0.999))).rgb;
+
+    // --- Directional light specular (GGX-like, sharp for clean glass) ---
+    float shininess = mix(32.0, 512.0, pow(1.0 - uRoughness, 2.0));
+    vec3 L   = normalize(-uDirLightDir);
+    vec3 H   = normalize(V + L);
+    float NdL = max(dot(N, L), 0.0);
+    float NdH = max(dot(N, H), 0.0);
+    float spec = pow(NdH, shininess) * NdL;
+    vec3 dirSpec = uDirLightColor * uDirLightIntensity * spec * (fresnel + 0.3);
+
+    // Soft diffuse contribution so light affects visible colour
+    vec3 dirDiff = tint * uDirLightColor * uDirLightIntensity * NdL * 0.25 * (1.0 - fresnel);
+
+    // --- Point lights specular + diffuse ---
+    vec3 pointContrib = vec3(0.0);
+    for (int i = 0; i < uNumPointLights; i++) {
+        vec3  lv   = uPointLights[i].pos - vFragPos;
+        float dist = length(lv);
+        if (dist > uPointLights[i].radius) continue;
+        vec3  Lp   = lv / dist;
+        float att  = 1.0 / (dist * dist + 0.5);
+        float win  = pow(max(1.0 - pow(dist / uPointLights[i].radius, 4.0), 0.0), 2.0);
+        float NdLp = max(dot(N, Lp), 0.0);
+        vec3  Hp   = normalize(V + Lp);
+        float NdHp = max(dot(N, Hp), 0.0);
+        float sp   = pow(NdHp, shininess) * NdLp;
+        vec3 col   = uPointLights[i].color * uPointLights[i].intensity * att * win;
+        pointContrib += col * (sp * (fresnel + 0.3) + tint * NdLp * 0.2 * (1.0 - fresnel));
+    }
+
+    // Compose: tinted scene seen through glass + specular highlights on top
+    vec3 transmitted = sceneColor * tint;
+    vec3 finalColor  = mix(transmitted, transmitted + tint * 0.1, baseOpacity)
+                       + dirSpec + dirDiff + pointContrib;
+
+    FragColor = vec4(finalColor, finalAlpha);
+})";
+
+struct Renderer {
+    int width = SCR_W, height = SCR_H;
+    GBuffer      gbuffer;
+    ShadowSystem shadow;
+    VCTSystem    vct;
+    PostFX       postfx;
+    GLuint gProg = 0, shadowProg = 0, lightProg = 0, glassProg = 0;
+
+    // Settings
+    bool  enableVCT = false; // Disabled by default for performance
+    float vctIndirect = 1.0f;
+    float vctSpecular = 0.5f;
+    float exposure = 1.0f;
+    float gamma = 2.2f;
+    int   voxelizeInterval = 60; // frames (increased from 30)
+    int   frameCount = 0;
+
+    // Dew BRDF v2 parameters (Callisto-inspired)
+    float dewDiffFresnel = 1.0f;  // grazing diffuse brightness [0,4]
+    float dewDiffFresnelFalloff = 0.75f; // fresnel ramp speed         [0,1]
+    float dewRetro = 1.0f;  // retroreflection strength   [0,4]
+    float dewRetroFalloff = 0.75f; // retroreflection falloff    [0,1]
+    float dewSmoothTerminator = 0.0f;  // terminator softness       [-1,1]
+    float dewTerminatorLen = 0.5f;  // terminator blend length    [0,1]
+    float dewSpecFresnelExp = 0.5f;  // Schlick exponent ctrl      [0,1]
+    float dewDualSpecRoughScale = 2.0f;  // 2nd lobe roughness mult    [1,16]
+    float dewDualSpecOpacity = 0.0f;  // dual specular blend        [0,1]
+    bool  wireframe = false;
+
+    void init() {
+        gbuffer.init(width, height);
+        shadow.init();
+        vct.init();
+        postfx.init(width, height);
+        gProg = linkProgram(gVS, gFS);
+        shadowProg = linkProgram(shadowVS, shadowFS, shadowGS);
+        lightProg = linkProgram(lightVS, lightFS);
+        glassProg = linkProgram(glassVS, glassFS);
+        spdlog::info("Renderer initialized ({}x{})", width, height);
+    }
+
+    void geometryPass(entt::registry& /*reg*/) {
+        // Geometry pass is fully handled inside drawScene()
+    }
+
+    void shadowPass(entt::registry& reg,
+        const glm::mat4& view, const Camera& cam) {
+        // Find directional light
+        glm::vec3 lightDir = glm::normalize(glm::vec3(-0.5f, -1, -0.3f));
+        glm::vec3 lightColor(1, 0.95f, 0.85f);
+        float     lightInt = 3.0f;
+        auto dv = reg.view<DirectionalLightComponent>();
+        dv.each([&](DirectionalLightComponent& dl) {
+            lightDir = dl.direction;
+            lightColor = dl.color;
+            lightInt = dl.intensity;
+            });
+        shadow.computeLightSpaceMats(lightDir, view,
+            glm::radians(cam.fov), (float)width / height, 0.1f);
+
+        glBindFramebuffer(GL_FRAMEBUFFER, shadow.fbo);
+        glViewport(0, 0, SHADOW_RES, SHADOW_RES);
+        glClear(GL_DEPTH_BUFFER_BIT);
+        glEnable(GL_DEPTH_TEST);
+        glCullFace(GL_FRONT);
+        glUseProgram(shadowProg);
+        for (int i = 0; i < CSM_CASCADES; i++) {
+            std::string n = "uLightSpaceMats[" + std::to_string(i) + "]";
+            setUniform(shadowProg, n.c_str(), shadow.lightSpaceMats[i]);
+        }
+        auto mv = reg.view<ModelComponent, TransformComponent>();
+        mv.each([&](entt::entity e, ModelComponent& model, TransformComponent& tf) {
+            glm::mat4 M = tf.matrix();
+            for (auto& mesh : model.meshes) {
+                setUniform(shadowProg, "uModel", M * mesh.localTransform);
+                glBindVertexArray(mesh.vao);
+                glDrawElements(GL_TRIANGLES, mesh.indexCount, GL_UNSIGNED_INT, nullptr);
+            }
+            });
+        glCullFace(GL_BACK);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+        // Voxelize periodically (only if VCT is enabled)
+        if (enableVCT && frameCount % voxelizeInterval == 0) {
+            std::vector<entt::entity> ents;
+            mv.each([&](entt::entity e, ModelComponent&, TransformComponent&) { ents.push_back(e); });
+            vct.voxelize(shadowProg, ents, reg);
+            vct.injectRadiance(lightDir, lightColor, lightInt);
+        }
+    }
+
+    void drawScene(entt::registry& reg,
+        const glm::mat4& view, const glm::mat4& proj) {
+        glBindFramebuffer(GL_FRAMEBUFFER, postfx.hdrFBO);
+        glViewport(0, 0, width, height);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+        // ---- Geometry pass ----
+        glBindFramebuffer(GL_FRAMEBUFFER, gbuffer.fbo);
+        glViewport(0, 0, width, height);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glEnable(GL_DEPTH_TEST);
+        glEnable(GL_CULL_FACE);
+        if (wireframe) glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+        glUseProgram(gProg);
+        setUniform(gProg, "uView", view);
+        setUniform(gProg, "uProj", proj);
+        auto mv = reg.view<ModelComponent, TransformComponent>();
+        mv.each([&](entt::entity, ModelComponent& model, TransformComponent& tf) {
+            glm::mat4 M = tf.matrix();
+            for (auto& mesh : model.meshes) {
+                // Skip glass materials in geometry pass - render in transparency pass
+                if (mesh.mat.isGlass) continue;
+
+                setUniform(gProg, "uModel", M * mesh.localTransform);
+                setUniform(gProg, "uAlbedo", mesh.mat.albedo);
+                setUniform(gProg, "uMetallic", mesh.mat.metallic);
+                setUniform(gProg, "uRoughness", mesh.mat.roughness);
+                setUniform(gProg, "uEmissive", mesh.mat.emissive);
+                setUniform(gProg, "uAlpha", mesh.mat.alpha);
+                auto bindTex = [&](GLuint t, int slot, const char* uni, const char* has) {
+                    glActiveTexture(GL_TEXTURE0 + slot);
+                    glBindTexture(GL_TEXTURE_2D, t ? t : 0);
+                    setUniform(gProg, uni, slot);
+                    setUniform(gProg, has, t ? 1 : 0);
+                    };
+                bindTex(mesh.mat.albedoMap, 0, "uAlbedoMap", "uHasAlbedo");
+                bindTex(mesh.mat.normalMap, 1, "uNormalMap", "uHasNormal");
+                bindTex(mesh.mat.metallicMap, 2, "uMetallicMap", "uHasMetallic");
+                bindTex(mesh.mat.roughnessMap, 3, "uRoughnessMap", "uHasRoughness");
+                bindTex(mesh.mat.aoMap, 4, "uAOMap", "uHasAO");
+                bindTex(mesh.mat.emissiveMap, 5, "uEmissiveMap", "uHasEmissive");
+                glBindVertexArray(mesh.vao);
+                glDrawElements(GL_TRIANGLES, mesh.indexCount, GL_UNSIGNED_INT, nullptr);
+            }
+            });
+        if (wireframe) glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+
+        // ---- Lighting pass ----
+        glBindFramebuffer(GL_FRAMEBUFFER, postfx.hdrFBO);
+        glViewport(0, 0, width, height);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDisable(GL_DEPTH_TEST);
+        glUseProgram(lightProg);
+
+        // Bind GBuffer
+        glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, gbuffer.gPosition);   setUniform(lightProg, "gPosition", 0);
+        glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, gbuffer.gNormal);     setUniform(lightProg, "gNormal", 1);
+        glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, gbuffer.gAlbedoSpec); setUniform(lightProg, "gAlbedoSpec", 2);
+        glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, gbuffer.gMRA);        setUniform(lightProg, "gMRA", 3);
+        glActiveTexture(GL_TEXTURE4); glBindTexture(GL_TEXTURE_2D, gbuffer.gEmissive);   setUniform(lightProg, "gEmissive", 4);
+        glActiveTexture(GL_TEXTURE5); glBindTexture(GL_TEXTURE_2D_ARRAY, shadow.shadowArray); setUniform(lightProg, "uShadowMap", 5);
+        glActiveTexture(GL_TEXTURE6); glBindTexture(GL_TEXTURE_3D, vct.voxelRadiance);   setUniform(lightProg, "uVoxelRadiance", 6);
+
+        // CSM matrices
+        for (int i = 0; i < CSM_CASCADES; i++) {
+            std::string n = "uLightSpaceMats[" + std::to_string(i) + "]";
+            setUniform(lightProg, n.c_str(), shadow.lightSpaceMats[i]);
+            std::string ce = "uCascadeEnds[" + std::to_string(i) + "]";
+            setUniform(lightProg, ce.c_str(), shadow.cascadeEnds[i]);
+        }
+        setUniform(lightProg, "uView", view);
+
+        // Directional light
+        glm::vec3 dirDir = glm::normalize(glm::vec3(-0.5f, -1, -0.3f));
+        glm::vec3 dirCol(1, 0.95f, 0.85f); float dirInt = 3.0f;
+        auto dv = reg.view<DirectionalLightComponent>();
+        dv.each([&](DirectionalLightComponent& dl) { dirDir = dl.direction; dirCol = dl.color; dirInt = dl.intensity; });
+        setUniform(lightProg, "uDirLightDir", dirDir);
+        setUniform(lightProg, "uDirLightColor", dirCol);
+        setUniform(lightProg, "uDirLightIntensity", dirInt);
+
+        // Point lights
+        auto pv = reg.view<PointLightComponent, TransformComponent>();
+        int plIdx = 0;
+        pv.each([&](PointLightComponent& pl, TransformComponent& tf) {
+            if (plIdx >= 16) return;
+            std::string b = "uPointLights[" + std::to_string(plIdx) + "]";
+            setUniform(lightProg, (b + ".pos").c_str(), tf.position);
+            setUniform(lightProg, (b + ".color").c_str(), pl.color);
+            setUniform(lightProg, (b + ".intensity").c_str(), pl.intensity);
+            setUniform(lightProg, (b + ".radius").c_str(), pl.radius);
+            plIdx++;
+            });
+        setUniform(lightProg, "uNumPointLights", plIdx);
+
+        // Camera
+        // Reconstruct pos from view
+        glm::mat4 invV = glm::inverse(view);
+        glm::vec3 camPos = glm::vec3(invV[3]);
+        setUniform(lightProg, "uCamPos", camPos);
+
+        // VCT
+        setUniform(lightProg, "uVoxelWorldSize", vct.worldSize);
+        setUniform(lightProg, "uVoxelDim", vct.dim);
+        setUniform(lightProg, "uVCTIndirectStrength", vctIndirect);
+        setUniform(lightProg, "uVCTSpecularStrength", vctSpecular);
+        setUniform(lightProg, "uEnableVCT", (int)enableVCT);
+
+        // Dew BRDF v2 parameters
+        setUniform(lightProg, "uDewDiffFresnel", dewDiffFresnel);
+        setUniform(lightProg, "uDewDiffFresnelFalloff", dewDiffFresnelFalloff);
+        setUniform(lightProg, "uDewRetro", dewRetro);
+        setUniform(lightProg, "uDewRetroFalloff", dewRetroFalloff);
+        setUniform(lightProg, "uDewSmoothTerminator", dewSmoothTerminator);
+        setUniform(lightProg, "uDewTerminatorLen", dewTerminatorLen);
+        setUniform(lightProg, "uDewSpecFresnelExp", dewSpecFresnelExp);
+        setUniform(lightProg, "uDewDualSpecRoughScale", dewDualSpecRoughScale);
+        setUniform(lightProg, "uDewDualSpecOpacity", dewDualSpecOpacity);
+        renderQuad();
+
+        // ---- Glass / Transparency pass (forward, blended on top of HDR buffer) ----
+        // Blit GBuffer depth into HDR FBO so glass respects depth
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, gbuffer.fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, postfx.hdrFBO);
+        glBlitFramebuffer(0, 0, width, height, 0, 0, width, height,
+            GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+        glBindFramebuffer(GL_FRAMEBUFFER, postfx.hdrFBO);
+        glViewport(0, 0, width, height);
+        glEnable(GL_DEPTH_TEST);
+        glDepthMask(GL_FALSE); // don't write depth for glass
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDisable(GL_CULL_FACE); // render both faces of glass
+
+        glUseProgram(glassProg);
+        setUniform(glassProg, "uView", view);
+        setUniform(glassProg, "uProj", proj);
+        setUniform(glassProg, "uCamPos", camPos);
+        setUniform(glassProg, "uScreenSize", glm::vec2((float)width, (float)height));
+        // Directional light for glass specular
+        setUniform(glassProg, "uDirLightDir", dirDir);
+        setUniform(glassProg, "uDirLightColor", dirCol);
+        setUniform(glassProg, "uDirLightIntensity", dirInt);
+        // Pass point lights to glass shader
+        int glassPlIdx = 0;
+        pv.each([&](PointLightComponent& pl, TransformComponent& tf) {
+            if (glassPlIdx >= 16) return;
+            std::string b = "uPointLights[" + std::to_string(glassPlIdx) + "]";
+            setUniform(glassProg, (b + ".pos").c_str(), tf.position);
+            setUniform(glassProg, (b + ".color").c_str(), pl.color);
+            setUniform(glassProg, (b + ".intensity").c_str(), pl.intensity);
+            setUniform(glassProg, (b + ".radius").c_str(), pl.radius);
+            glassPlIdx++;
+            });
+        setUniform(glassProg, "uNumPointLights", glassPlIdx);
+        // Scene color for refraction sampling
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, postfx.hdrColor[0]);
+        setUniform(glassProg, "uSceneColor", 0);
+
+        mv.each([&](entt::entity, ModelComponent& model, TransformComponent& tf) {
+            glm::mat4 M = tf.matrix();
+            for (auto& mesh : model.meshes) {
+                if (!mesh.mat.isGlass) continue;
+                setUniform(glassProg, "uModel", M * mesh.localTransform);
+                setUniform(glassProg, "uAlbedo", mesh.mat.albedo);
+                setUniform(glassProg, "uAlpha", mesh.mat.alpha);
+                setUniform(glassProg, "uRoughness", mesh.mat.roughness);
+                glActiveTexture(GL_TEXTURE1);
+                if (mesh.mat.albedoMap) {
+                    glBindTexture(GL_TEXTURE_2D, mesh.mat.albedoMap);
+                    setUniform(glassProg, "uHasAlbedo", 1);
+                }
+                else {
+                    glBindTexture(GL_TEXTURE_2D, 0);
+                    setUniform(glassProg, "uHasAlbedo", 0);
+                }
+                setUniform(glassProg, "uAlbedoMap", 1);
+                glBindVertexArray(mesh.vao);
+                glDrawElements(GL_TRIANGLES, mesh.indexCount, GL_UNSIGNED_INT, nullptr);
+            }
+            });
+
+        glDepthMask(GL_TRUE);
+        glDisable(GL_BLEND);
+        glEnable(GL_CULL_FACE);
+
+        // ---- Bloom + Tonemap ----
+        postfx.renderBloom(width, height);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, width, height);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDisable(GL_DEPTH_TEST);
+        glUseProgram(postfx.hdrProg);
+        glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, postfx.hdrColor[0]); setUniform(postfx.hdrProg, "uHDR", 0);
+        glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, postfx.pingpongColor[0]); setUniform(postfx.hdrProg, "uBloom", 1);
+        setUniform(postfx.hdrProg, "uExposure", exposure);
+        setUniform(postfx.hdrProg, "uGamma", gamma);
+        renderQuad();
+        glEnable(GL_DEPTH_TEST);
+
+        frameCount++;
+    }
+};
+
+// ============================================================
+//  Global state
+// ============================================================
+static Camera    g_cam;
+static bool      g_mouseCapture = false;
+static float     g_lastFrame = 0;
+static entt::registry g_reg;
+static Renderer  g_renderer;
+
+// ============================================================
+//  GLFW callbacks
+// ============================================================
+static void framebufferSizeCB(GLFWwindow*, int w, int h) {
+    if (w <= 0 || h <= 0) return; // ignore minimize events
+    g_renderer.width = w; g_renderer.height = h;
+    glViewport(0, 0, w, h);
+}
+static void mouseButtonCB(GLFWwindow* win, int btn, int action, int) {
+    if (ImGui::GetIO().WantCaptureMouse) return;
+    // Right-click TOGGLES mouse capture so WASD works without holding the button
+    if (btn == GLFW_MOUSE_BUTTON_RIGHT && action == GLFW_PRESS) {
+        g_mouseCapture = !g_mouseCapture;
+        glfwSetInputMode(win, GLFW_CURSOR,
+            g_mouseCapture ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+        g_cam.firstMouse = true; // always reset to prevent camera jump
+    }
+    // Middle mouse button also toggles capture
+    if (btn == GLFW_MOUSE_BUTTON_MIDDLE && action == GLFW_PRESS) {
+        g_mouseCapture = !g_mouseCapture;
+        glfwSetInputMode(win, GLFW_CURSOR,
+            g_mouseCapture ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+        g_cam.firstMouse = true;
+    }
+}
+static void cursorPosCB(GLFWwindow*, double x, double y) {
+    if (g_mouseCapture) g_cam.processMouse(x, y);
+}
+static void scrollCB(GLFWwindow*, double, double dy) {
+    if (!ImGui::GetIO().WantCaptureMouse)
+        g_cam.fov = glm::clamp(g_cam.fov - (float)dy * 2.0f, 10.0f, 90.0f);
+}
+
+// ============================================================
+//  Spawn helpers
+// ============================================================
+static entt::entity spawnModel(const std::string& path,
+    glm::vec3 pos = { 0,0,0 }) {
+    ModelComponent mc;
+    if (!loadModel(path, mc)) return entt::tombstone;
+    auto e = g_reg.create();
+    g_reg.emplace<ModelComponent>(e, std::move(mc));
+    auto& tf = g_reg.emplace<TransformComponent>(e);
+    tf.position = pos;
+    return e;
+}
+static entt::entity spawnPointLight(glm::vec3 pos = { 0,2,0 },
+    glm::vec3 col = { 1,1,1 },
+    float intensity = 10.0f,
+    float radius = 10.0f) {
+    auto e = g_reg.create();
+    auto& tf = g_reg.emplace<TransformComponent>(e);
+    tf.position = pos;
+    auto& pl = g_reg.emplace<PointLightComponent>(e);
+    pl.color = col;
+    pl.intensity = intensity;
+    pl.radius = radius;
+    return e;
+}
+
+// ============================================================
+//  ImGui Panel
+// ============================================================
+static std::vector<entt::entity> g_models;
+static std::vector<entt::entity> g_pointLights;
+static entt::entity              g_dirLight = entt::tombstone;
+
+static void drawImGui() {
+    ImGui_ImplOpenGL3_NewFrame();
+    ImGui_ImplGlfw_NewFrame();
+    ImGui::NewFrame();
+
+    // ---- Main Menu ----
+    if (ImGui::BeginMainMenuBar()) {
+        if (ImGui::BeginMenu("File")) {
+            if (ImGui::MenuItem("Import Model...")) {
+                std::string path = platformOpenDialog();
+                if (!path.empty()) {
+                    entt::entity e = spawnModel(path);
+                    if (e != entt::tombstone) g_models.push_back(e);
+                }
+            }
+            if (ImGui::MenuItem("Exit")) { exit(0); }
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Add")) {
+            if (ImGui::MenuItem("Point Light")) {
+                g_pointLights.push_back(spawnPointLight({ 0,2,0 }));
+            }
+            ImGui::EndMenu();
+        }
+        ImGui::EndMainMenuBar();
+    }
+
+    // ---- Scene Hierarchy ----
+    ImGui::SetNextWindowPos({ 0,20 }, ImGuiCond_Once);
+    ImGui::SetNextWindowSize({ 300,400 }, ImGuiCond_Once);
+    ImGui::Begin("Scene");
+    ImGui::Text("Models (%zu)", g_models.size());
+    ImGui::Separator();
+    static int selectedModel = -1;
+    for (int i = 0; i < (int)g_models.size(); i++) {
+        auto e = g_models[i];
+        auto& mc = g_reg.get<ModelComponent>(e);
+        bool sel = selectedModel == i;
+        if (ImGui::Selectable(mc.name.c_str(), sel))
+            selectedModel = i;
+    }
+    ImGui::Spacing();
+    ImGui::Text("Point Lights (%zu)", g_pointLights.size());
+    ImGui::Separator();
+    static int selectedPL = -1;
+    for (int i = 0; i < (int)g_pointLights.size(); i++) {
+        std::string lbl = "PointLight " + std::to_string(i);
+        bool sel = selectedPL == i;
+        if (ImGui::Selectable(lbl.c_str(), sel)) selectedPL = i;
+    }
+    ImGui::End();
+
+    // ---- Inspector ----
+    ImGui::SetNextWindowPos({ 0,420 }, ImGuiCond_Once);
+    ImGui::SetNextWindowSize({ 300,300 }, ImGuiCond_Once);
+    ImGui::Begin("Inspector");
+    if (selectedModel >= 0 && selectedModel < (int)g_models.size()) {
+        auto e = g_models[selectedModel];
+        auto& tf = g_reg.get<TransformComponent>(e);
+        auto& mc = g_reg.get<ModelComponent>(e);
+        ImGui::Text("Model: %s", mc.name.c_str());
+        ImGui::DragFloat3("Position##m", glm::value_ptr(tf.position), 0.1f);
+        ImGui::DragFloat3("Rotation##m", glm::value_ptr(tf.rotation), 1.0f);
+        ImGui::DragFloat3("Scale##m", glm::value_ptr(tf.scale), 0.01f);
+        if (ImGui::Button("Delete##m")) {
+            g_reg.destroy(e);
+            g_models.erase(g_models.begin() + selectedModel);
+            selectedModel = -1;
+        }
+    }
+    if (selectedPL >= 0 && selectedPL < (int)g_pointLights.size()) {
+        auto e = g_pointLights[selectedPL];
+        auto& tf = g_reg.get<TransformComponent>(e);
+        auto& pl = g_reg.get<PointLightComponent>(e);
+        ImGui::Text("Point Light %d", selectedPL);
+        ImGui::DragFloat3("Position##pl", glm::value_ptr(tf.position), 0.1f);
+        ImGui::ColorEdit3("Color##pl", glm::value_ptr(pl.color));
+        ImGui::DragFloat("Intensity##pl", &pl.intensity, 0.1f, 0, 100);
+        ImGui::DragFloat("Radius##pl", &pl.radius, 0.1f, 0, 100);
+        if (ImGui::Button("Delete##pl")) {
+            g_reg.destroy(e);
+            g_pointLights.erase(g_pointLights.begin() + selectedPL);
+            selectedPL = -1;
+        }
+    }
+    ImGui::End();
+
+    // ---- Renderer Settings ----
+    ImGui::SetNextWindowPos({ SCR_W - 320,20 }, ImGuiCond_Once);
+    ImGui::SetNextWindowSize({ 300, 500 }, ImGuiCond_Once);
+    ImGui::Begin("Renderer");
+    ImGui::SeparatorText("Tone Mapping");
+    ImGui::DragFloat("Exposure", &g_renderer.exposure, 0.05f, 0.1f, 10.0f);
+    ImGui::DragFloat("Gamma", &g_renderer.gamma, 0.05f, 1.0f, 3.0f);
+    ImGui::SeparatorText("VCT GI");
+    ImGui::Checkbox("Enable VCT", &g_renderer.enableVCT);
+    ImGui::DragFloat("Indirect Str", &g_renderer.vctIndirect, 0.05f, 0, 5);
+    ImGui::DragFloat("Specular Str", &g_renderer.vctSpecular, 0.05f, 0, 5);
+    ImGui::DragInt("Revox Interval", &g_renderer.voxelizeInterval, 1, 1, 120);
+    ImGui::Text("Voxel Dim: %d^3", VOXEL_DIM);
+    ImGui::Text("Voxel World Size: %.1f", VOXEL_WORLD_SZ);
+    ImGui::SeparatorText("Shadows (CSM)");
+    if (g_dirLight != entt::tombstone) {
+        auto& dl = g_reg.get<DirectionalLightComponent>(g_dirLight);
+        ImGui::DragFloat3("Dir", glm::value_ptr(dl.direction), 0.01f, -1, 1);
+        dl.direction = glm::normalize(dl.direction);
+        ImGui::ColorEdit3("Sun Color", glm::value_ptr(dl.color));
+        ImGui::DragFloat("Sun Int", &dl.intensity, 0.1f, 0, 20);
+    }
+    ImGui::SeparatorText("Misc");
+    ImGui::Checkbox("Wireframe", &g_renderer.wireframe);
+    ImGui::SeparatorText("Dew BRDF v2");
+    ImGui::DragFloat("Diff Fresnel", &g_renderer.dewDiffFresnel, 0.05f, 0.0f, 4.0f);
+    ImGui::DragFloat("Diff Fres Falloff", &g_renderer.dewDiffFresnelFalloff, 0.01f, 0.0f, 1.0f);
+    ImGui::DragFloat("Retroreflection", &g_renderer.dewRetro, 0.05f, 0.0f, 4.0f);
+    ImGui::DragFloat("Retro Falloff", &g_renderer.dewRetroFalloff, 0.01f, 0.0f, 1.0f);
+    ImGui::DragFloat("Smooth Terminator", &g_renderer.dewSmoothTerminator, 0.01f, -1.0f, 1.0f);
+    ImGui::DragFloat("Terminator Len", &g_renderer.dewTerminatorLen, 0.01f, 0.0f, 1.0f);
+    ImGui::DragFloat("Spec Fresnel Exp", &g_renderer.dewSpecFresnelExp, 0.01f, 0.0f, 1.0f);
+    ImGui::DragFloat("Dual Spec Scale", &g_renderer.dewDualSpecRoughScale, 0.1f, 1.0f, 16.0f);
+    ImGui::DragFloat("Dual Spec Opacity", &g_renderer.dewDualSpecOpacity, 0.01f, 0.0f, 1.0f);
+    ImGui::SeparatorText("Camera");
+    ImGui::DragFloat3("Cam Pos", glm::value_ptr(g_cam.pos), 0.1f);
+    ImGui::DragFloat("Cam Speed", &g_cam.speed, 0.1f, 0.1f, 50.0f);
+    ImGui::DragFloat("Cam FOV", &g_cam.fov, 1.0f, 10.0f, 120.0f);
+    ImGui::End();
+
+    // ---- Stats ----
+    ImGui::SetNextWindowPos({ SCR_W - 320, 540 }, ImGuiCond_Once);
+    ImGui::SetNextWindowSize({ 300,100 }, ImGuiCond_Once);
+    ImGui::Begin("Stats");
+    ImGui::Text("FPS: %.1f", ImGui::GetIO().Framerate);
+    ImGui::Text("Frame: %d", g_renderer.frameCount);
+    int meshCount = 0;
+    for (auto e : g_models) meshCount += (int)g_reg.get<ModelComponent>(e).meshes.size();
+    ImGui::Text("Draw calls (geo): %d", meshCount);
+    ImGui::End();
+
+    ImGui::Render();
+    ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+}
+
+// ============================================================
+//  Main
+// ============================================================
+int main() {
+    spdlog::set_level(spdlog::level::info);
+    spdlog::info("Starting Deferred VCT Renderer");
+
+    // --- GLFW init ---
+    if (!glfwInit()) { spdlog::critical("GLFW init failed"); return 1; }
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 6);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+    glfwWindowHint(GLFW_SAMPLES, 4);
+
+    GLFWwindow* window = glfwCreateWindow(SCR_W, SCR_H,
+        "Deferred VCT Renderer", nullptr, nullptr);
+    if (!window) { spdlog::critical("Window creation failed"); glfwTerminate(); return 1; }
+    glfwMakeContextCurrent(window);
+    glfwSwapInterval(1); // vsync on to prevent tearing
+
+    if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) {
+        spdlog::critical("GLAD init failed"); return 1;
+    }
+    spdlog::info("OpenGL {}", (const char*)glGetString(GL_VERSION));
+
+    glfwSetFramebufferSizeCallback(window, framebufferSizeCB);
+    glfwSetMouseButtonCallback(window, mouseButtonCB);
+    glfwSetCursorPosCallback(window, cursorPosCB);
+    glfwSetScrollCallback(window, scrollCB);
+
+    // --- ImGui ---
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO(); (void)io;
+    // NOTE: NavEnableKeyboard removed — it hijacks WASD camera movement
+    ImGui::StyleColorsDark();
+    // Nicer style tweaks
+    ImGuiStyle& style = ImGui::GetStyle();
+    style.WindowRounding = 6.0f;
+    style.FrameRounding = 4.0f;
+    style.GrabRounding = 4.0f;
+    style.FramePadding = { 6,4 };
+    style.Colors[ImGuiCol_WindowBg] = ImVec4(0.08f, 0.08f, 0.10f, 0.95f);
+    style.Colors[ImGuiCol_Header] = ImVec4(0.2f, 0.4f, 0.7f, 0.6f);
+    style.Colors[ImGuiCol_HeaderHovered] = ImVec4(0.3f, 0.5f, 0.9f, 0.8f);
+    style.Colors[ImGuiCol_Button] = ImVec4(0.2f, 0.4f, 0.7f, 0.7f);
+    style.Colors[ImGuiCol_ButtonHovered] = ImVec4(0.3f, 0.5f, 0.9f, 1.0f);
+    ImGui_ImplGlfw_InitForOpenGL(window, true);
+    ImGui_ImplOpenGL3_Init("#version 460");
+
+    // --- File dialog (platform native) ---
+    dialogInit();
+
+    // --- Renderer ---
+    g_renderer.init();
+
+    // --- Directional light entity ---
+    g_dirLight = g_reg.create();
+    auto& dl = g_reg.emplace<DirectionalLightComponent>(g_dirLight);
+    dl.direction = glm::normalize(glm::vec3(-0.5f, -1, -0.3f));
+    g_reg.emplace<TransformComponent>(g_dirLight);
+
+    // --- Default scene: add some point lights ---
+    g_pointLights.push_back(spawnPointLight({ 3,3,3 }, { 1,0.5f,0.2f }, 20, 15));
+    g_pointLights.push_back(spawnPointLight({ -4,2,-2 }, { 0.2f,0.5f,1 }, 15, 12));
+
+    glEnable(GL_DEPTH_TEST);
+    glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
+
+    // ---- Main loop ----
+    while (!glfwWindowShouldClose(window)) {
+        float now = (float)glfwGetTime();
+        float dt = now - g_lastFrame;
+        g_lastFrame = now;
+
+        glfwPollEvents();
+
+        // WASD camera movement works always (unless typing in UI)
+        if (!ImGui::GetIO().WantCaptureKeyboard)
+            g_cam.processKeyboard(window, dt);
+
+        // ESC to release mouse capture
+        if (g_mouseCapture && glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS) {
+            g_mouseCapture = false;
+            glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+            g_cam.firstMouse = true;
+        }
+
+        glm::mat4 view = g_cam.getView();
+        glm::mat4 proj = g_cam.getProj((float)g_renderer.width / std::max(g_renderer.height, 1));
+
+        // Shadow pass
+        g_renderer.shadowPass(g_reg, view, g_cam);
+        // Draw (geo + lighting + postfx)
+        g_renderer.drawScene(g_reg, view, proj);
+        // UI
+        drawImGui();
+
+        glfwSwapBuffers(window);
+    }
+
+    // Cleanup
+    dialogQuit();
+    ImGui_ImplOpenGL3_Shutdown();
+    ImGui_ImplGlfw_Shutdown();
+    ImGui::DestroyContext();
+    glfwDestroyWindow(window);
+    glfwTerminate();
+    return 0;
+}
+

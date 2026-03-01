@@ -1,0 +1,604 @@
+# Asset Information
+Name: Jiotto Caspita F1 Road Car 1989  by Alex.Ka.
+Meshes: 60
+
+Mesh 0:
+  Indices: 13800
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 1:
+  Indices: 18816
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 2:
+  Indices: 57858
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 3:
+  Indices: 4851
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 4:
+  Indices: 20892
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 5:
+  Indices: 11442
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 6:
+  Indices: 1668
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 7:
+  Indices: 1542
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 8:
+  Indices: 306
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 9:
+  Indices: 3024
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 10:
+  Indices: 372
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 11:
+  Indices: 24
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 12:
+  Indices: 216
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.05
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 0.15
+  IsGlass: true
+
+Mesh 13:
+  Indices: 1968
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 14:
+  Indices: 984
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 15:
+  Indices: 78
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 16:
+  Indices: 738
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 17:
+  Indices: 198
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 18:
+  Indices: 24192
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 19:
+  Indices: 10752
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 20:
+  Indices: 14400
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 21:
+  Indices: 6480
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 22:
+  Indices: 7368
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 23:
+  Indices: 2208
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 24:
+  Indices: 33600
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 25:
+  Indices: 17364
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 26:
+  Indices: 4968
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 27:
+  Indices: 540
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 28:
+  Indices: 672
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 29:
+  Indices: 2058
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 30:
+  Indices: 5760
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 31:
+  Indices: 72
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 32:
+  Indices: 276
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 33:
+  Indices: 18804
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 34:
+  Indices: 960
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 35:
+  Indices: 480
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 36:
+  Indices: 48
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 37:
+  Indices: 108
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 38:
+  Indices: 336
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 39:
+  Indices: 540
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 40:
+  Indices: 12
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 41:
+  Indices: 72
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 42:
+  Indices: 432
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 43:
+  Indices: 9846
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 44:
+  Indices: 102
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 45:
+  Indices: 132
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 46:
+  Indices: 60
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 47:
+  Indices: 348
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 48:
+  Indices: 48
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 49:
+  Indices: 39
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 50:
+  Indices: 960
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 51:
+  Indices: 1680
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 52:
+  Indices: 3234
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 53:
+  Indices: 21
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 54:
+  Indices: 24
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 55:
+  Indices: 12
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 56:
+  Indices: 1248
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 57:
+  Indices: 18
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 58:
+  Indices: 6480
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 59:
+  Indices: 540
+  Albedo: 0.6 0.6 0.6
+  Metallic: 0
+  Roughness: 0.5
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+

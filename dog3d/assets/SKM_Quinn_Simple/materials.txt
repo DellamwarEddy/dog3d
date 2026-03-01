@@ -1,0 +1,24 @@
+# Asset Information
+Name: SKM_Quinn_Simple
+Meshes: 2
+
+Mesh 0:
+  Indices: 106836
+  Albedo: 0.8 0.8 0.8
+  Metallic: 0
+  Roughness: 0.552786
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+
+Mesh 1:
+  Indices: 155004
+  Albedo: 0.8 0.8 0.8
+  Metallic: 0
+  Roughness: 0.552786
+  AO: 1
+  Emissive: 0 0 0
+  Alpha: 1
+  IsGlass: false
+

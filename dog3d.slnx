@@ -1,0 +1,7 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="dog3d/dog3d.vcxproj" Id="f401edcf-e885-447f-886b-b615a7d9c2df" />
+</Solution>
